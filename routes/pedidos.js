@@ -552,12 +552,10 @@ router.post('/', async (req, res) => {
                 isUSD = String(data.co_mone || existingHeader?.co_mone || '').includes('US');
             }
             
-            const currentTasa = resTasa.recordset[0]?.tasa_v || 1;
-            let tasaDoc = Number(data.tasa || existingHeader?.tasa || currentTasa);
-            
-            if (tasaDoc <= 1 && currentTasa > 1) {
-                tasaDoc = currentTasa; // Auto-corrección de bug anterior
-            }
+            const currentTasa = Number(resTasa.recordset[0]?.tasa_v || 0);
+            let tasaDoc = currentTasa > 1
+                ? currentTasa
+                : Number(data.tasa || existingHeader?.tasa || 1);
             
             // Consultar último precio vigente por artículo/tipo en saArtPrecio y respetar solo renglones PRECIO_AUT:
             const latestPriceMap = await fetchLatestArticlePrices(
