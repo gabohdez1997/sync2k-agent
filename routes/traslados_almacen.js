@@ -381,6 +381,136 @@ async function rebuildTrasladoCostosSafe(transaction, trasNum) {
     }
 }
 
+/**
+ * Resuelve descripción y costo unitario por defecto (último costo real de compra en USD,
+ * o respaldo calculado con Precio de Venta 1 / (1 + Margen 1 / 100)) convertido a la moneda del traslado.
+ */
+async function resolveDefaultArticleCosts(pool, artCodes, coMone, tasaDia) {
+    const artInfoMap = new Map();
+    if (!Array.isArray(artCodes) || artCodes.length === 0) return artInfoMap;
+
+    const bindArts = (request, prefix) => {
+        return artCodes.map((c, idx) => {
+            const param = `${prefix}_${idx}`;
+            request.input(param, sql.Char(30), padProfit(c, 30));
+            return `@${param}`;
+        }).join(', ');
+    };
+
+    const artReq = pool.request();
+    const costReq = pool.request();
+    const priceReq = pool.request();
+
+    const artPh = bindArts(artReq, 'art');
+    const costPh = bindArts(costReq, 'cost');
+    const pricePh = bindArts(priceReq, 'price');
+
+    const [artRes, costRes, priceRes] = await Promise.all([
+        artReq.query(`
+            SELECT LTRIM(RTRIM(co_art)) AS co_art,
+                   LTRIM(RTRIM(art_des)) AS art_des
+            FROM saArticulo
+            WHERE co_art IN (${artPh})
+        `),
+        costReq.query(`
+            SELECT r.co_art, r.cost_unit_om, r.cost_unit
+            FROM (
+                SELECT LTRIM(RTRIM(fr.co_art)) AS co_art,
+                       CASE
+                           WHEN LTRIM(RTRIM(fn.co_mone)) IN ('BS', 'VES')
+                               THEN (fr.cost_unit / NULLIF((SELECT TOP 1 tasa_v FROM saTasa WHERE (co_mone LIKE 'US%') AND fecha <= fn.fec_emis ORDER BY fecha DESC), 0))
+                           ELSE fr.cost_unit_om
+                       END AS cost_unit_om,
+                       fr.cost_unit,
+                       ROW_NUMBER() OVER(PARTITION BY fr.co_art ORDER BY fn.fec_emis DESC, fn.fe_us_in DESC) AS rn
+                FROM saFacturaCompraReng fr
+                INNER JOIN saFacturaCompra fn ON fr.doc_num = fn.doc_num
+                WHERE fr.co_art IN (${costPh}) AND fn.anulado = 0
+            ) r
+            WHERE r.rn = 1
+        `).catch(err => {
+            console.warn('[TRASLADOS ALMACEN] Error consultando último costo real:', err.message);
+            return { recordset: [] };
+        }),
+        priceReq.query(`
+            SELECT p.co_art, p.precio, p.co_mone, ISNULL(m.monto_min, 0) AS margen
+            FROM (
+                SELECT LTRIM(RTRIM(ap.co_art)) AS co_art,
+                       ap.co_art AS raw_co_art,
+                       ap.co_precio,
+                       ap.monto AS precio,
+                       LTRIM(RTRIM(ap.co_mone)) AS co_mone,
+                       ROW_NUMBER() OVER(PARTITION BY ap.co_art ORDER BY ap.desde DESC) AS rn
+                FROM saArtPrecio ap
+                WHERE ap.co_art IN (${pricePh})
+                  AND LTRIM(RTRIM(ap.co_precio)) IN ('01', '1')
+                  AND ap.Inactivo = 0
+                  AND GETDATE() >= ap.desde
+                  AND (ap.hasta IS NULL OR GETDATE() <= ap.hasta)
+            ) p
+            LEFT JOIN saArtMargen m
+              ON m.co_art = p.raw_co_art
+             AND LTRIM(RTRIM(m.co_precio)) IN ('01', '1')
+            WHERE p.rn = 1
+        `).catch(err => {
+            console.warn('[TRASLADOS ALMACEN] Error consultando precio/margen 1:', err.message);
+            return { recordset: [] };
+        })
+    ]);
+
+    const costMap = new Map();
+    for (const r of (costRes.recordset || [])) {
+        const key = String(r.co_art || '').trim().toUpperCase();
+        if (key) costMap.set(key, Number(r.cost_unit_om || 0));
+    }
+
+    const precio1Map = new Map();
+    for (const r of (priceRes.recordset || [])) {
+        const key = String(r.co_art || '').trim().toUpperCase();
+        if (key && !precio1Map.has(key)) {
+            precio1Map.set(key, {
+                precio: Number(r.precio || 0),
+                co_mone: String(r.co_mone || 'USD').trim().toUpperCase(),
+                margen: Number(r.margen || 0)
+            });
+        }
+    }
+
+    const upperMone = String(coMone || 'USD').trim().toUpperCase();
+    const isBs = upperMone === 'BS' || upperMone === 'VES';
+    const rate = Number(tasaDia || 1) > 0 ? Number(tasaDia) : 1;
+
+    for (const r of (artRes.recordset || [])) {
+        const key = String(r.co_art || '').trim().toUpperCase();
+        if (!key) continue;
+
+        const realUsd = Number(costMap.get(key) || 0);
+        let costUsd = 0;
+
+        if (realUsd > 0) {
+            costUsd = realUsd;
+        } else {
+            const p1Info = precio1Map.get(key);
+            const p1 = Number(p1Info?.precio || 0);
+            const m1 = Number(p1Info?.margen || 0);
+            const p1Mone = String(p1Info?.co_mone || 'USD').trim().toUpperCase();
+
+            if (p1 > 0) {
+                const p1Usd = (p1Mone === 'BS' || p1Mone === 'VES') && rate > 1 ? (p1 / rate) : p1;
+                costUsd = m1 > 0 ? (p1Usd / (1 + (m1 / 100))) : 0;
+            }
+        }
+
+        const defaultCost = isBs ? (costUsd * rate) : costUsd;
+        artInfoMap.set(key, {
+            art_des: String(r.art_des || '').trim(),
+            defaultCost: Number(defaultCost.toFixed(5))
+        });
+    }
+
+    return artInfoMap;
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/v1/traslados-almacen/almacenes
 // ────────────────────────────────────────────────────────────────────────────
@@ -660,29 +790,7 @@ router.post('/', async (req, res) => {
         const almTmp = String(temporal?.co_alma || '999').trim();
 
         const artCodes = [...new Set(data.renglones.map(r => String(r.co_art || '').trim()).filter(Boolean))];
-        const artInfoMap = new Map();
-        if (artCodes.length > 0) {
-            const artReq = pool.request();
-            const artPh = artCodes.map((c, idx) => {
-                const p = `art_${idx}`;
-                artReq.input(p, sql.Char(30), padProfit(c, 30));
-                return `@${p}`;
-            }).join(', ');
-            const artRes = await artReq.query(`
-                SELECT LTRIM(RTRIM(co_art)) AS co_art,
-                       LTRIM(RTRIM(art_des)) AS art_des,
-                       ISNULL(ult_cos_un, 0) AS ult_cos_un,
-                       ISNULL(cos_pro_un, 0) AS cos_pro_un
-                FROM saArticulo
-                WHERE co_art IN (${artPh})
-            `);
-            for (const r of (artRes.recordset || [])) {
-                artInfoMap.set(String(r.co_art || '').trim().toUpperCase(), {
-                    art_des: String(r.art_des || '').trim(),
-                    defaultCost: Number(r.ult_cos_un || r.cos_pro_un || 0)
-                });
-            }
-        }
+        const artInfoMap = await resolveDefaultArticleCosts(pool, artCodes, coMone, tasaDia);
 
         const preparedLines = [];
         for (const reng of data.renglones) {
@@ -918,19 +1026,26 @@ router.put('/:tras_num', async (req, res) => {
 
         const almTmp = String(existingHeader.alm_tmp || temporal?.co_alma || '999').trim();
 
+        const artCodes = [...new Set(data.renglones.map(r => String(r.co_art || '').trim()).filter(Boolean))];
+        const artInfoMap = await resolveDefaultArticleCosts(pool, artCodes, coMone, tasaDia);
+
         const preparedLines = [];
         for (const reng of data.renglones) {
             const qty = Math.abs(Number(reng.total_art || 0));
             if (qty <= 0) continue;
             const coArtClean = String(reng.co_art || '').trim();
             if (!coArtClean) continue;
+            const artMeta = artInfoMap.get(coArtClean.toUpperCase());
             const resolvedUni = await resolveUnidadArticulo(pool, coArtClean, reng.co_uni, auditUser, sucuCode);
+            const rawCost = Number(reng.cost_unit || 0);
+            const costUnit = rawCost > 0 ? rawCost : (artMeta?.defaultCost || 0);
+
             preparedLines.push({
                 coArtClean,
-                artDes: reng.art_des || coArtClean,
+                artDes: reng.art_des || artMeta?.art_des || coArtClean,
                 coUni: resolvedUni || '01',
                 qty,
-                costUnit: Math.max(0, Number(reng.cost_unit || 0))
+                costUnit
             });
         }
 
