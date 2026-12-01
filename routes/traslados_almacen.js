@@ -366,6 +366,21 @@ async function insertPistaSafe(transaction, { user, sucu, tabla, rowguid, tipoOp
     }
 }
 
+async function rebuildTrasladoCostosSafe(transaction, trasNum) {
+    try {
+        await transaction.request()
+            .input('tras_num', sql.Char(20), padProfit(trasNum, 20))
+            .query(`
+                IF OBJECT_ID('dbo.pCostosEntradaSalidaReconstruir', 'P') IS NOT NULL
+                BEGIN
+                    EXEC dbo.pCostosEntradaSalidaReconstruir @sCodigoDoc = @tras_num, @sTipoDoc = 'TRAS';
+                END
+            `);
+    } catch (e) {
+        console.warn(`[TRASLADOS ALMACEN] Reconstrucción de costos no completada para ${trasNum} (no crítico):`, e.message);
+    }
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // GET /api/v1/traslados-almacen/almacenes
 // ────────────────────────────────────────────────────────────────────────────
@@ -730,7 +745,7 @@ router.post('/', async (req, res) => {
                 .input('monto_dist', sql.Decimal(18, 2), 0)
                 .input('confirma', sql.Bit, 0)
                 .input('fec_sal', sql.SmallDateTime, today)
-                .input('fec_conf', sql.SmallDateTime, null)
+                .input('fec_conf', sql.SmallDateTime, today)
                 .input('anulado', sql.Bit, 0)
                 .input('co_us_in', sql.Char(6), padProfit(auditUser, 6))
                 .input('co_sucu_in', sql.Char(6), padProfit(sucuCode, 6))
@@ -794,6 +809,8 @@ router.post('/', async (req, res) => {
                 await adjustWarehouseStock(transaction, line.coArtClean, almTmp, line.qty, serviceArts);
                 rengNum++;
             }
+
+            await rebuildTrasladoCostosSafe(transaction, trasNum);
 
             await insertPistaSafe(transaction, {
                 user: auditUser,
@@ -1008,6 +1025,8 @@ router.put('/:tras_num', async (req, res) => {
                     WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
                 `);
 
+            await rebuildTrasladoCostosSafe(transaction, tras_num);
+
             await insertPistaSafe(transaction, {
                 user: auditUser,
                 sucu: sucuCode,
@@ -1127,6 +1146,8 @@ router.post('/:tras_num/confirmar', async (req, res) => {
                     WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
                 `);
 
+            await rebuildTrasladoCostosSafe(transaction, tras_num);
+
             await insertPistaSafe(transaction, {
                 user: auditUser,
                 sucu: sucuCode,
@@ -1137,7 +1158,7 @@ router.post('/:tras_num/confirmar', async (req, res) => {
             });
 
             await transaction.commit();
-            console.log(`✅ [TRASLADOS ALMACEN CONFIRMAR] ${tras_num}: ${hdr.alm_tmp} -> ${hdr.alm_dest} autorizado por ${auditUser}.`);
+            console.log(`✅ [TRASLADOS ALMACEN CONFIRMAR] ${tras_num}: ${hdr.alm_tmp} -> ${destInfo.co_alma} autorizado por ${auditUser}.`);
             return res.status(200).json({
                 success: true,
                 message: `Traslado ${String(tras_num).trim()} autorizado y recibido en almacén destino.`
@@ -1151,6 +1172,170 @@ router.post('/:tras_num/confirmar', async (req, res) => {
         return res.status(500).json({
             success: false,
             message: error.message || `Error al autorizar el traslado ${tras_num}.`
+        });
+    }
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// POST /api/v1/traslados-almacen/:tras_num/reversar — Reversa confirmación (alm_dest -> alm_tmp)
+// ────────────────────────────────────────────────────────────────────────────
+router.post('/:tras_num/reversar', async (req, res) => {
+    const { tras_num } = req.params;
+    const data = req.body || {};
+
+    try {
+        const pool = await resolvePool(req);
+
+        const hdrRes = await pool.request()
+            .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+            .query(`
+                SELECT TOP 1 RTRIM(tras_num) AS tras_num,
+                       fecha,
+                       RTRIM(alm_orig) AS alm_orig,
+                       RTRIM(alm_tmp) AS alm_tmp,
+                       RTRIM(ISNULL(alm_dest, '')) AS alm_dest,
+                       confirma, anulado, rowguid
+                FROM saTraslado
+                WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
+            `);
+
+        if (!hdrRes.recordset || hdrRes.recordset.length === 0) {
+            return res.status(404).json({ success: false, message: `Traslado ${tras_num} no encontrado.` });
+        }
+
+        const hdr = hdrRes.recordset[0];
+        if (hdr.anulado) {
+            return res.status(400).json({ success: false, message: `El traslado ${tras_num} está anulado y no puede reversarse.` });
+        }
+        if (!hdr.confirma) {
+            return res.status(200).json({ success: true, already_pending: true, message: `El traslado ${tras_num} ya se encuentra en tránsito.` });
+        }
+        if (!hdr.alm_dest) {
+            return res.status(400).json({ success: false, message: `El traslado ${tras_num} no tiene almacén destino para reversar.` });
+        }
+
+        const [rengRes, auditInfo] = await Promise.all([
+            pool.request()
+                .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                .query(`
+                    SELECT r.co_art,
+                           RTRIM(ISNULL(a.art_des, r.co_art)) AS art_des,
+                           r.total_art,
+                           RTRIM(ISNULL(a.tipo, 'V')) AS tipo_art
+                    FROM saTrasladoReng r
+                    LEFT JOIN saArticulo a ON r.co_art = a.co_art
+                    WHERE LTRIM(RTRIM(r.tras_num)) = LTRIM(RTRIM(@tras_num))
+                `),
+            resolveAuditBranchAndUser(pool, data, req, true)
+        ]);
+
+        const lines = rengRes.recordset || [];
+        const { sucuCode, auditUser } = auditInfo;
+
+        const transaction = new sql.Transaction(pool);
+        await transaction.begin();
+
+        try {
+            // Validar stock disponible en alm_dest antes de reversar hacia tránsito
+            const totalsByArt = new Map();
+            for (const line of lines) {
+                if (String(line.tipo_art || '').trim().toUpperCase() === 'S') continue;
+                const qty = Math.abs(Number(line.total_art || 0));
+                if (qty <= 0) continue;
+                const art = String(line.co_art || '').trim().toUpperCase();
+                if (!totalsByArt.has(art)) {
+                    totalsByArt.set(art, { co_art: art, art_des: line.art_des || art, qty: 0 });
+                }
+                totalsByArt.get(art).qty += qty;
+            }
+
+            const checks = Array.from(totalsByArt.values());
+            if (checks.length > 0) {
+                const stkReq = new sql.Request(transaction);
+                stkReq.input('alm', sql.Char(6), padProfit(hdr.alm_dest, 6));
+                const ph = checks.map((c, idx) => {
+                    const p = `rev_art_${idx}`;
+                    stkReq.input(p, sql.Char(30), padProfit(c.co_art, 30));
+                    return `@${p}`;
+                }).join(', ');
+                const stkRes = await stkReq.query(`
+                    SELECT LTRIM(RTRIM(co_art)) AS co_art,
+                           ISNULL(SUM(stock), 0) AS stock_act
+                    FROM saStockAlmacen
+                    WHERE co_art IN (${ph})
+                      AND LTRIM(RTRIM(co_alma)) = LTRIM(RTRIM(@alm))
+                      AND LTRIM(RTRIM(tipo)) = 'ACT'
+                    GROUP BY co_art
+                `);
+                const stockMap = new Map();
+                for (const row of (stkRes.recordset || [])) {
+                    stockMap.set(String(row.co_art || '').trim().toUpperCase(), Number(row.stock_act || 0));
+                }
+
+                const shortages = [];
+                for (const chk of checks) {
+                    const avail = stockMap.get(chk.co_art) || 0;
+                    if (avail + 0.0001 < chk.qty) {
+                        shortages.push(`"${chk.art_des}" (${chk.co_art}): actual ${avail.toFixed(2)}, requerido ${chk.qty.toFixed(2)}`);
+                    }
+                }
+                if (shortages.length > 0) {
+                    await transaction.rollback();
+                    return res.status(400).json({
+                        success: false,
+                        message: `Stock insuficiente en almacén destino "${hdr.alm_dest}" para reversar: ${shortages.join(' | ')}`
+                    });
+                }
+            }
+
+            for (const line of lines) {
+                if (String(line.tipo_art || '').trim().toUpperCase() === 'S') continue;
+                const qty = Math.abs(Number(line.total_art || 0));
+                if (qty <= 0) continue;
+                await adjustWarehouseStock(transaction, line.co_art, hdr.alm_dest, -qty);
+                await adjustWarehouseStock(transaction, line.co_art, hdr.alm_tmp, qty);
+            }
+
+            await transaction.request()
+                .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                .query(`
+                    UPDATE saTraslado
+                    SET confirma = 0,
+                        fec_conf = fecha,
+                        co_us_mo = @co_us_mo,
+                        co_sucu_mo = @co_sucu_mo,
+                        fe_us_mo = GETDATE()
+                    WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
+                `);
+
+            await rebuildTrasladoCostosSafe(transaction, tras_num);
+
+            await insertPistaSafe(transaction, {
+                user: auditUser,
+                sucu: sucuCode,
+                tabla: 'saTraslado',
+                rowguid: hdr.rowguid,
+                tipoOp: 'M',
+                campos: tras_num
+            });
+
+            await transaction.commit();
+            console.log(`↩️ [TRASLADOS ALMACEN REVERSAR] ${tras_num}: ${hdr.alm_dest} -> ${hdr.alm_tmp} reversado por ${auditUser}.`);
+            return res.status(200).json({
+                success: true,
+                message: `Confirmación del traslado ${String(tras_num).trim()} reversada a En Tránsito.`
+            });
+        } catch (err) {
+            try { await transaction.rollback(); } catch (rbErr) {}
+            throw err;
+        }
+    } catch (error) {
+        console.error('❌ [TRASLADOS ALMACEN REVERSAR ERROR]:', error.message);
+        return res.status(500).json({
+            success: false,
+            message: error.message || `Error al reversar la confirmación del traslado ${tras_num}.`
         });
     }
 });
@@ -1225,6 +1410,8 @@ router.post('/:tras_num/anular', async (req, res) => {
                         fe_us_mo = GETDATE()
                     WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
                 `);
+
+            await rebuildTrasladoCostosSafe(transaction, tras_num);
 
             await insertPistaSafe(transaction, {
                 user: auditUser,
