@@ -1171,7 +1171,7 @@ router.put('/:tras_num', async (req, res) => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// POST /api/v1/traslados-almacen/:tras_num/confirmar — Autoriza/Confirma traslado
+// POST /api/v1/traslados-almacen/:tras_num/confirmar — Autoriza/Confirma traslado (total o selectivo)
 // ────────────────────────────────────────────────────────────────────────────
 router.post('/:tras_num/confirmar', async (req, res) => {
     const { tras_num } = req.params;
@@ -1183,13 +1183,18 @@ router.post('/:tras_num/confirmar', async (req, res) => {
         const hdrRes = await pool.request()
             .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
             .query(`
-                SELECT TOP 1 RTRIM(tras_num) AS tras_num,
-                       RTRIM(alm_orig) AS alm_orig,
-                       RTRIM(alm_tmp) AS alm_tmp,
-                       RTRIM(ISNULL(alm_dest, '')) AS alm_dest,
-                       confirma, anulado, rowguid
-                FROM saTraslado
-                WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
+                SELECT TOP 1 RTRIM(t.tras_num) AS tras_num,
+                       RTRIM(ISNULL(t.motivo_glo, '')) AS motivo_glo,
+                       RTRIM(t.alm_orig) AS alm_orig,
+                       RTRIM(ISNULL(ao.des_alma, t.alm_orig)) AS des_orig,
+                       RTRIM(t.alm_tmp) AS alm_tmp,
+                       RTRIM(ISNULL(t.alm_dest, '')) AS alm_dest,
+                       t.confirma, t.anulado, t.rowguid,
+                       RTRIM(ISNULL(t.co_us_in, '')) AS co_us_in,
+                       RTRIM(ISNULL(t.co_sucu_in, '01')) AS co_sucu_in
+                FROM saTraslado t
+                LEFT JOIN saAlmacen ao ON t.alm_orig = ao.co_alma
+                WHERE LTRIM(RTRIM(t.tras_num)) = LTRIM(RTRIM(@tras_num))
             `);
 
         if (!hdrRes.recordset || hdrRes.recordset.length === 0) {
@@ -1212,15 +1217,35 @@ router.post('/:tras_num/confirmar', async (req, res) => {
             return res.status(400).json({ success: false, message: 'El almacén de destino no puede ser igual al almacén de origen.' });
         }
 
+        const unselectedAction = String(data.unselected_action || 'keep_pending').trim().toLowerCase() === 'return_origin'
+            ? 'return_origin'
+            : 'keep_pending';
+
         const [{ all }, rengRes, auditInfo] = await Promise.all([
             resolveAlmacenesInfo(pool),
             pool.request()
                 .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
                 .query(`
-                    SELECT r.co_art, r.total_art, RTRIM(ISNULL(a.tipo, 'V')) AS tipo_art
+                    SELECT r.reng_num,
+                           RTRIM(r.co_art) AS co_art,
+                           r.total_art,
+                           ISNULL(r.stotal_art, 0) AS stotal_art,
+                           RTRIM(r.co_uni) AS co_uni,
+                           RTRIM(ISNULL(r.sco_uni, '')) AS sco_uni,
+                           ISNULL(r.cost_unit, 0) AS cost_unit,
+                           ISNULL(r.lote_asignado, 0) AS lote_asignado,
+                           ISNULL(r.costo_adi1, 0) AS costo_adi1,
+                           ISNULL(r.costo_adi2, 0) AS costo_adi2,
+                           ISNULL(r.costo_adi3, 0) AS costo_adi3,
+                           RTRIM(ISNULL(r.co_us_in, '')) AS co_us_in,
+                           RTRIM(ISNULL(r.co_sucu_in, '')) AS co_sucu_in,
+                           r.fe_us_in,
+                           RTRIM(ISNULL(a.tipo, 'V')) AS tipo_art,
+                           RTRIM(ISNULL(a.art_des, r.co_art)) AS art_des
                     FROM saTrasladoReng r
                     LEFT JOIN saArticulo a ON r.co_art = a.co_art
                     WHERE LTRIM(RTRIM(r.tras_num)) = LTRIM(RTRIM(@tras_num))
+                    ORDER BY r.reng_num ASC
                 `),
             resolveAuditBranchAndUser(pool, data, req, true)
         ]);
@@ -1231,37 +1256,277 @@ router.post('/:tras_num/confirmar', async (req, res) => {
         }
 
         const lines = rengRes.recordset || [];
+        if (lines.length === 0) {
+            return res.status(400).json({ success: false, message: `El traslado ${tras_num} no tiene artículos registrados.` });
+        }
+
+        const lineByReng = new Map();
+        for (const l of lines) {
+            lineByReng.set(Number(l.reng_num), l);
+        }
+
+        let confirmedLines = [];
+        let remainderLines = [];
+
+        if (data.items === undefined || data.items === null) {
+            confirmedLines = lines.map(l => ({
+                ...l,
+                confirmQty: Math.abs(Number(l.total_art || 0))
+            })).filter(l => l.confirmQty > 0.00001);
+        } else {
+            if (!Array.isArray(data.items) || data.items.length === 0) {
+                return res.status(400).json({ success: false, message: 'Debe seleccionar al menos un artículo para confirmar.' });
+            }
+
+            const selectedMap = new Map();
+            for (const reqItem of data.items) {
+                const rengNum = parseInt(reqItem?.reng_num, 10);
+                if (!Number.isInteger(rengNum) || !lineByReng.has(rengNum)) {
+                    return res.status(400).json({ success: false, message: `Renglón inválido en la selección (${reqItem?.reng_num}).` });
+                }
+                if (selectedMap.has(rengNum)) {
+                    return res.status(400).json({ success: false, message: `El renglón ${rengNum} está duplicado en la selección.` });
+                }
+                const origLine = lineByReng.get(rengNum);
+                const origQty = Math.abs(Number(origLine.total_art || 0));
+                const rawQty = reqItem?.confirm_qty !== undefined && reqItem?.confirm_qty !== null
+                    ? Number(reqItem.confirm_qty)
+                    : origQty;
+                if (!Number.isFinite(rawQty) || rawQty < 0) {
+                    return res.status(400).json({ success: false, message: `Cantidad inválida para el artículo ${origLine.co_art}.` });
+                }
+                if (rawQty > origQty + 0.00001) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `La cantidad a confirmar de "${origLine.art_des}" (${rawQty}) supera lo trasladado (${origQty}).`
+                    });
+                }
+                selectedMap.set(rengNum, Math.min(rawQty, origQty));
+            }
+
+            for (const l of lines) {
+                const origQty = Math.abs(Number(l.total_art || 0));
+                const confirmQty = selectedMap.has(Number(l.reng_num))
+                    ? Number(selectedMap.get(Number(l.reng_num)))
+                    : 0;
+                const remQty = Number((origQty - confirmQty).toFixed(5));
+
+                if (confirmQty > 0.00001) {
+                    confirmedLines.push({ ...l, confirmQty });
+                }
+                if (remQty > 0.00001) {
+                    remainderLines.push({ ...l, remainderQty: remQty });
+                }
+            }
+        }
+
+        if (confirmedLines.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'Debe seleccionar al menos un artículo con cantidad mayor a cero para confirmar.'
+            });
+        }
+
         const { sucuCode, auditUser } = auditInfo;
 
         const transaction = new sql.Transaction(pool);
         await transaction.begin();
 
         try {
-            for (const line of lines) {
+            // 1. Ingresar al almacén destino los artículos seleccionados (alm_tmp -> destInfo)
+            for (const line of confirmedLines) {
                 if (String(line.tipo_art || '').trim().toUpperCase() === 'S') continue;
-                const qty = Math.abs(Number(line.total_art || 0));
+                const qty = Math.abs(Number(line.confirmQty || 0));
                 if (qty <= 0) continue;
                 await adjustWarehouseStock(transaction, line.co_art, hdr.alm_tmp, -qty);
                 await adjustWarehouseStock(transaction, line.co_art, destInfo.co_alma, qty);
             }
 
-            await transaction.request()
-                .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
-                .input('alm_dest', sql.Char(6), padProfit(destInfo.co_alma, 6))
-                .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
-                .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
-                .query(`
-                    UPDATE saTraslado
-                    SET alm_dest = @alm_dest,
-                        confirma = 1,
-                        fec_conf = GETDATE(),
-                        co_us_mo = @co_us_mo,
-                        co_sucu_mo = @co_sucu_mo,
-                        fe_us_mo = GETDATE()
-                    WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
-                `);
+            let remainderTrasNum = null;
 
-            await rebuildTrasladoCostosSafe(transaction, tras_num);
+            if (remainderLines.length > 0) {
+                // Confirmación parcial: reescribir saTrasladoReng de este traslado solo con lo confirmado
+                await transaction.request()
+                    .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                    .query('DELETE FROM saTrasladoReng WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))');
+
+                let confRengNum = 1;
+                for (const line of confirmedLines) {
+                    const rengGuidRes = await transaction.request().query('SELECT NEWID() AS guid');
+                    const rengRowguid = rengGuidRes.recordset[0].guid;
+
+                    await transaction.request()
+                        .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                        .input('reng_num', sql.Int, confRengNum)
+                        .input('co_art', sql.Char(30), padProfit(line.co_art, 30))
+                        .input('total_art', sql.Decimal(18, 5), line.confirmQty)
+                        .input('stotal_art', sql.Decimal(18, 5), Number(line.stotal_art || 0))
+                        .input('co_uni', sql.Char(6), padProfit(line.co_uni || '01', 6))
+                        .input('sco_uni', sql.Char(6), line.sco_uni ? padProfit(line.sco_uni, 6) : null)
+                        .input('cost_unit', sql.Decimal(18, 5), Number(line.cost_unit || 0))
+                        .input('lote_asignado', sql.Bit, line.lote_asignado ? 1 : 0)
+                        .input('costo_adi1', sql.Decimal(18, 5), Number(line.costo_adi1 || 0))
+                        .input('costo_adi2', sql.Decimal(18, 5), Number(line.costo_adi2 || 0))
+                        .input('costo_adi3', sql.Decimal(18, 5), Number(line.costo_adi3 || 0))
+                        .input('co_us_in', sql.Char(6), padProfit(line.co_us_in || hdr.co_us_in || auditUser, 6))
+                        .input('co_sucu_in', sql.Char(6), padProfit(line.co_sucu_in || hdr.co_sucu_in || sucuCode, 6))
+                        .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                        .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                        .input('rowguid', sql.UniqueIdentifier, rengRowguid)
+                        .query(`
+                            INSERT INTO saTrasladoReng (
+                                tras_num, reng_num, co_art, total_art, stotal_art, co_uni, sco_uni,
+                                cost_unit, lote_asignado, costo_adi1, costo_adi2, costo_adi3,
+                                co_us_in, co_sucu_in, fe_us_in, co_us_mo, co_sucu_mo, fe_us_mo, rowguid
+                            ) VALUES (
+                                @tras_num, @reng_num, @co_art, @total_art, @stotal_art, @co_uni, @sco_uni,
+                                @cost_unit, @lote_asignado, @costo_adi1, @costo_adi2, @costo_adi3,
+                                @co_us_in, @co_sucu_in, GETDATE(), @co_us_mo, @co_sucu_mo, GETDATE(), @rowguid
+                            )
+                        `);
+                    confRengNum++;
+                }
+
+                await transaction.request()
+                    .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                    .input('alm_dest', sql.Char(6), padProfit(destInfo.co_alma, 6))
+                    .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                    .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                    .query(`
+                        UPDATE saTraslado
+                        SET alm_dest = @alm_dest,
+                            confirma = 1,
+                            fec_conf = GETDATE(),
+                            co_us_mo = @co_us_mo,
+                            co_sucu_mo = @co_sucu_mo,
+                            fe_us_mo = GETDATE()
+                        WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
+                    `);
+
+                await rebuildTrasladoCostosSafe(transaction, tras_num);
+
+                if (unselectedAction === 'return_origin') {
+                    // Devolver los artículos/cantidades no confirmados desde temporal al almacén origen
+                    for (const rem of remainderLines) {
+                        if (String(rem.tipo_art || '').trim().toUpperCase() === 'S') continue;
+                        const qty = Math.abs(Number(rem.remainderQty || 0));
+                        if (qty <= 0) continue;
+                        await adjustWarehouseStock(transaction, rem.co_art, hdr.alm_tmp, -qty);
+                        await adjustWarehouseStock(transaction, rem.co_art, hdr.alm_orig, qty);
+                    }
+                } else {
+                    // Dejar remanente en tránsito generando un nuevo traslado pendiente (conserva stock en alm_tmp)
+                    const corrRes = await getProximoConsecutivo({
+                        runner: transaction,
+                        co_tipo_serie: 'TRASLADO',
+                        co_sucur: hdr.co_sucu_in || sucuCode || '01'
+                    });
+                    const rawRemNum = corrRes?.docNum;
+                    if (!rawRemNum) {
+                        throw new Error('No se pudo generar el correlativo de traslado para el remanente pendiente.');
+                    }
+                    remainderTrasNum = String(rawRemNum).trim();
+
+                    const remHdrGuidRes = await transaction.request().query('SELECT NEWID() AS guid');
+                    const remRowguid = remHdrGuidRes.recordset[0].guid;
+                    const remMotivo = (`REMANENTE ${String(tras_num).trim()}${hdr.motivo_glo ? ' - ' + hdr.motivo_glo : ''}`)
+                        .trim()
+                        .substring(0, 80);
+
+                    await transaction.request()
+                        .input('rem_tras_num', sql.Char(20), padProfit(remainderTrasNum, 20))
+                        .input('orig_tras_num', sql.Char(20), padProfit(tras_num, 20))
+                        .input('rem_motivo', sql.VarChar(80), remMotivo)
+                        .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                        .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                        .input('rem_rowguid', sql.UniqueIdentifier, remRowguid)
+                        .query(`
+                            INSERT INTO saTraslado (
+                                tras_num, motivo_glo, fecha, tasa, co_mone,
+                                alm_orig, alm_tmp, alm_dest, monto_dist,
+                                confirma, fec_sal, fec_conf, anulado,
+                                seriales_s, seriales_e, numcom, feccom, dis_cen,
+                                campo1, campo2, campo3, campo4, campo5, campo6, campo7, campo8,
+                                co_us_in, co_sucu_in, fe_us_in, co_us_mo, co_sucu_mo, fe_us_mo, rowguid
+                            )
+                            SELECT
+                                @rem_tras_num, @rem_motivo, fecha, tasa, co_mone,
+                                alm_orig, alm_tmp, NULL, 0,
+                                0, fec_sal, fecha, 0,
+                                NULL, NULL, NULL, NULL, NULL,
+                                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                                co_us_in, co_sucu_in, GETDATE(), @co_us_mo, @co_sucu_mo, GETDATE(), @rem_rowguid
+                            FROM saTraslado
+                            WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@orig_tras_num))
+                        `);
+
+                    let remRengNum = 1;
+                    for (const rem of remainderLines) {
+                        const rengGuidRes = await transaction.request().query('SELECT NEWID() AS guid');
+                        const rengRowguid = rengGuidRes.recordset[0].guid;
+
+                        await transaction.request()
+                            .input('tras_num', sql.Char(20), padProfit(remainderTrasNum, 20))
+                            .input('reng_num', sql.Int, remRengNum)
+                            .input('co_art', sql.Char(30), padProfit(rem.co_art, 30))
+                            .input('total_art', sql.Decimal(18, 5), rem.remainderQty)
+                            .input('stotal_art', sql.Decimal(18, 5), Number(rem.stotal_art || 0))
+                            .input('co_uni', sql.Char(6), padProfit(rem.co_uni || '01', 6))
+                            .input('sco_uni', sql.Char(6), rem.sco_uni ? padProfit(rem.sco_uni, 6) : null)
+                            .input('cost_unit', sql.Decimal(18, 5), Number(rem.cost_unit || 0))
+                            .input('lote_asignado', sql.Bit, rem.lote_asignado ? 1 : 0)
+                            .input('costo_adi1', sql.Decimal(18, 5), Number(rem.costo_adi1 || 0))
+                            .input('costo_adi2', sql.Decimal(18, 5), Number(rem.costo_adi2 || 0))
+                            .input('costo_adi3', sql.Decimal(18, 5), Number(rem.costo_adi3 || 0))
+                            .input('co_us_in', sql.Char(6), padProfit(rem.co_us_in || hdr.co_us_in || auditUser, 6))
+                            .input('co_sucu_in', sql.Char(6), padProfit(rem.co_sucu_in || hdr.co_sucu_in || sucuCode, 6))
+                            .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                            .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                            .input('rowguid', sql.UniqueIdentifier, rengRowguid)
+                            .query(`
+                                INSERT INTO saTrasladoReng (
+                                    tras_num, reng_num, co_art, total_art, stotal_art, co_uni, sco_uni,
+                                    cost_unit, lote_asignado, costo_adi1, costo_adi2, costo_adi3,
+                                    co_us_in, co_sucu_in, fe_us_in, co_us_mo, co_sucu_mo, fe_us_mo, rowguid
+                                ) VALUES (
+                                    @tras_num, @reng_num, @co_art, @total_art, @stotal_art, @co_uni, @sco_uni,
+                                    @cost_unit, @lote_asignado, @costo_adi1, @costo_adi2, @costo_adi3,
+                                    @co_us_in, @co_sucu_in, GETDATE(), @co_us_mo, @co_sucu_mo, GETDATE(), @rowguid
+                                )
+                            `);
+                        remRengNum++;
+                    }
+
+                    await rebuildTrasladoCostosSafe(transaction, remainderTrasNum);
+
+                    await insertPistaSafe(transaction, {
+                        user: auditUser,
+                        sucu: sucuCode,
+                        tabla: 'saTraslado',
+                        rowguid: remRowguid,
+                        tipoOp: 'I',
+                        campos: remainderTrasNum
+                    });
+                }
+            } else {
+                await transaction.request()
+                    .input('tras_num', sql.Char(20), padProfit(tras_num, 20))
+                    .input('alm_dest', sql.Char(6), padProfit(destInfo.co_alma, 6))
+                    .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                    .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                    .query(`
+                        UPDATE saTraslado
+                        SET alm_dest = @alm_dest,
+                            confirma = 1,
+                            fec_conf = GETDATE(),
+                            co_us_mo = @co_us_mo,
+                            co_sucu_mo = @co_sucu_mo,
+                            fe_us_mo = GETDATE()
+                        WHERE LTRIM(RTRIM(tras_num)) = LTRIM(RTRIM(@tras_num))
+                    `);
+
+                await rebuildTrasladoCostosSafe(transaction, tras_num);
+            }
 
             await insertPistaSafe(transaction, {
                 user: auditUser,
@@ -1273,10 +1538,23 @@ router.post('/:tras_num/confirmar', async (req, res) => {
             });
 
             await transaction.commit();
-            console.log(`✅ [TRASLADOS ALMACEN CONFIRMAR] ${tras_num}: ${hdr.alm_tmp} -> ${destInfo.co_alma} autorizado por ${auditUser}.`);
+
+            const trimmedTras = String(tras_num).trim();
+            let message = `Traslado ${trimmedTras} autorizado y recibido en almacén destino.`;
+            if (remainderLines.length > 0) {
+                message = remainderTrasNum
+                    ? `Traslado ${trimmedTras} confirmado parcialmente (${confirmedLines.length} renglones). Remanente generado en tránsito: ${remainderTrasNum}.`
+                    : `Traslado ${trimmedTras} confirmado parcialmente (${confirmedLines.length} renglones). El remanente fue devuelto al almacén origen (${hdr.alm_orig}).`;
+            }
+
+            console.log(`✅ [TRASLADOS ALMACEN CONFIRMAR] ${tras_num}: ${hdr.alm_tmp} -> ${destInfo.co_alma} (${confirmedLines.length} confirmados, ${remainderLines.length} remanentes) por ${auditUser}.`);
             return res.status(200).json({
                 success: true,
-                message: `Traslado ${String(tras_num).trim()} autorizado y recibido en almacén destino.`
+                message,
+                confirmed_count: confirmedLines.length,
+                remaining_count: remainderLines.length,
+                remainder_tras_num: remainderTrasNum,
+                unselected_action: remainderLines.length > 0 ? unselectedAction : null
             });
         } catch (err) {
             try { await transaction.rollback(); } catch (rbErr) {}
