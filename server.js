@@ -133,6 +133,8 @@ app.use('/api/v1/pagos',       require('./routes/pagos'));
 app.use('/api/v1/payables',    require('./routes/pagos'));
 app.use('/api/v1/ajustes',     require('./routes/ajustes'));
 app.use('/api/v1/traslados-almacen', require('./routes/traslados_almacen'));
+app.use('/api/v1/inventario-fisico', require('./routes/inventario_fisico'));
+app.use('/api/v1/physical-inventory', require('./routes/inventario_fisico'));
 app.use('/api/v1/query',       require('./routes/query'));
 app.use('/api/v1/analisis-compras', require('./routes/analisis_compras'));
 app.use('/api/v1/analisis-ventas', require('./routes/analisis_ventas'));
