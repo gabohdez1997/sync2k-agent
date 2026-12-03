@@ -1629,7 +1629,7 @@ router.get('/articulos-ventas', async (req, res) => {
 
 router.get('/resumen-cobros', async (req, res) => {
     try {
-        const { sede, fecha, criterio } = req.query;
+        const { sede, fecha, fecha_desde, fecha_hasta, criterio, cajeros } = req.query;
         const servers = getServers();
         const targets = sede ? servers.filter(s => s.id === sede) : servers;
 
@@ -1640,24 +1640,54 @@ router.get('/resumen-cobros', async (req, res) => {
         const srv = targets[0];
         const pool = await getPool(srv.id, req.sqlAuth);
         const r = pool.request();
-        
-        // Fecha única, por defecto hoy
+
         const today = new Date().toISOString().split('T')[0];
-        const f = fecha || today;
+        let fDesde = (fecha_desde || fecha || today).toString().trim().slice(0, 10);
+        let fHasta = (fecha_hasta || fecha || fDesde).toString().trim().slice(0, 10);
+        if (fDesde > fHasta) {
+            const tmp = fDesde;
+            fDesde = fHasta;
+            fHasta = tmp;
+        }
 
-        // Pasar como texto para evitar desajustes de zona horaria de Node/mssql
-        r.input('fecha', sql.VarChar, f);
+        // Límites locales sargables [dt_desde, dt_hasta_excl) para usar índices sin CAST(... AS DATE)
+        const [y1, m1, d1] = fDesde.split('-').map(Number);
+        const [y2, m2, d2] = fHasta.split('-').map(Number);
+        const dtDesde = new Date(y1, m1 - 1, d1, 0, 0, 0, 0);
+        const dtHastaExcl = new Date(y2, m2 - 1, d2 + 1, 0, 0, 0, 0);
 
-        // Obtener la tasa de cambio de ese día o anterior
+        // Obtener tasa y catálogos livianos en paralelo (evita JOINs/OUTER APPLY pesados sobre movimientos)
         const rTasa = pool.request();
-        rTasa.input('fecha', sql.SmallDateTime, `${f} 23:59:59`);
-        const qTasa = await rTasa.query(`
-            SELECT TOP 1 tasa_v 
-            FROM saTasa 
-            WHERE fecha <= @fecha 
-            ORDER BY fecha DESC
-        `);
-        const tasaDia = (qTasa.recordset && qTasa.recordset.length > 0 && Number(qTasa.recordset[0].tasa_v) > 0) ? Number(qTasa.recordset[0].tasa_v) : 1;
+        rTasa.input('fecha', sql.SmallDateTime, `${fHasta} 23:59:59`);
+
+        const [qTasa, qCuentas, qBancos, qTarjetas] = await Promise.all([
+            rTasa.query(`
+                SELECT TOP 1 tasa_v
+                FROM saTasa
+                WHERE fecha <= @fecha
+                ORDER BY fecha DESC
+            `),
+            pool.request().query(`
+                SELECT RTRIM(cod_cta) AS cod_cta, RTRIM(ISNULL(co_ban, '')) AS co_ban, RTRIM(ISNULL(num_cta, '')) AS num_cta, RTRIM(ISNULL(co_mone, '')) AS co_mone
+                FROM saCuentaBancaria
+            `),
+            pool.request().query(`
+                SELECT RTRIM(co_ban) AS co_ban, RTRIM(ISNULL(des_ban, '')) AS des_ban
+                FROM saBanco
+            `),
+            pool.request().query(`
+                SELECT RTRIM(co_tar) AS co_tar, RTRIM(ISNULL(des_tar, '')) AS des_tar
+                FROM saTarjetaCredito
+            `)
+        ]);
+
+        const tasaDia = (qTasa.recordset && qTasa.recordset.length > 0 && Number(qTasa.recordset[0].tasa_v) > 0)
+            ? Number(qTasa.recordset[0].tasa_v)
+            : 1;
+
+        r.input('dt_desde', sql.DateTime, dtDesde);
+        r.input('dt_hasta_excl', sql.DateTime, dtHastaExcl);
+        r.input('tasa_fallback', sql.Decimal(18, 6), tasaDia);
 
         // Criterio de filtro: 'fe_us_in' (default) | 'fe_us_mo' | 'fecha'
         const crit = (criterio || 'fe_us_in').trim().toLowerCase();
@@ -1671,52 +1701,199 @@ router.get('/resumen-cobros', async (req, res) => {
             dateColumn = 'c.fecha';
             userColumn = 'c.co_us_in';
         } else {
-            // fe_us_in / creacion por defecto
             dateColumn = 'c.fe_us_in';
             userColumn = 'c.co_us_in';
         }
+
+        const cashierList = typeof cajeros === 'string'
+            ? cajeros.split(',').map(c => c.trim().toUpperCase()).filter(Boolean)
+            : [];
+        let cashierFilterSql = '';
+        if (cashierList.length > 0) {
+            const placeholders = cashierList.map((code, idx) => {
+                const paramName = `caj_${idx}`;
+                r.input(paramName, sql.VarChar, code);
+                return `@${paramName}`;
+            });
+            cashierFilterSql = `AND UPPER(RTRIM(${userColumn})) IN (${placeholders.join(', ')})`;
+        }
+
+        const detailExpr = `
+            CASE 
+                WHEN RTRIM(r.forma_pag) IN ('DP', 'TP', 'CH') THEN RTRIM(ISNULL(r.cod_cta, ''))
+                WHEN RTRIM(r.forma_pag) = 'EF' THEN RTRIM(ISNULL(r.cod_caja, ''))
+                WHEN RTRIM(r.forma_pag) = 'TJ' THEN RTRIM(ISNULL(r.co_tar, ''))
+                ELSE RTRIM(ISNULL(r.cod_cta, ''))
+            END`;
 
         const querySQL = `
             SELECT 
                 RTRIM(${userColumn}) AS usuario, 
                 RTRIM(r.forma_pag) AS forma_pag, 
-                CASE 
-                    WHEN RTRIM(r.forma_pag) IN ('DP', 'TP') THEN RTRIM(ISNULL(r.cod_cta, ''))
-                    WHEN RTRIM(r.forma_pag) = 'EF' THEN RTRIM(ISNULL(r.cod_caja, ''))
-                    WHEN RTRIM(r.forma_pag) = 'TJ' THEN RTRIM(ISNULL(r.co_tar, ''))
-                    ELSE ''
-                END AS detalle,
-                SUM(r.mont_doc) AS total_bs
+                ${detailExpr} AS detalle,
+                RTRIM(ISNULL(r.co_ban, '')) AS co_ban_row,
+                COUNT(*) AS operaciones,
+                SUM(r.mont_doc) AS total_bs,
+                SUM(
+                    CASE
+                        WHEN ISNULL(c.tasa, 0) > 0 THEN r.mont_doc / c.tasa
+                        ELSE r.mont_doc / @tasa_fallback
+                    END
+                ) AS total_usd
             FROM saCobroTPReng r
             INNER JOIN saCobro c ON r.cob_num = c.cob_num
             WHERE ISNULL(c.anulado, 0) = 0
-              AND CAST(${dateColumn} AS DATE) = CAST(@fecha AS DATE)
+              AND ${dateColumn} >= @dt_desde
+              AND ${dateColumn} < @dt_hasta_excl
+              ${cashierFilterSql}
             GROUP BY 
                 RTRIM(${userColumn}), 
                 RTRIM(r.forma_pag), 
-                CASE 
-                    WHEN RTRIM(r.forma_pag) IN ('DP', 'TP') THEN RTRIM(ISNULL(r.cod_cta, ''))
-                    WHEN RTRIM(r.forma_pag) = 'EF' THEN RTRIM(ISNULL(r.cod_caja, ''))
-                    WHEN RTRIM(r.forma_pag) = 'TJ' THEN RTRIM(ISNULL(r.co_tar, ''))
-                    ELSE ''
-                END
-            ORDER BY 
-                RTRIM(${userColumn}), 
-                RTRIM(r.forma_pag), 
-                detalle
+                ${detailExpr},
+                RTRIM(ISNULL(r.co_ban, ''))
         `;
 
         const resData = await r.query(querySQL);
-        
-        // Agregar equivalente en USD
-        const rows = resData.recordset.map(row => ({
-            ...row,
-            total_usd: Number((row.total_bs / tasaDia).toFixed(2))
-        }));
+
+        const bancosMap = new Map();
+        const bancosList = [];
+        for (const b of qBancos.recordset || []) {
+            const code = (b.co_ban || '').trim();
+            const name = (b.des_ban || '').trim();
+            if (!code) continue;
+            bancosMap.set(code, name);
+            bancosList.push({ co_ban: code, des_ban: name, upper: name.toUpperCase() });
+        }
+
+        const cuentasMap = new Map();
+        for (const c of qCuentas.recordset || []) {
+            const codCta = (c.cod_cta || '').trim();
+            if (!codCta) continue;
+            cuentasMap.set(codCta, {
+                co_ban: (c.co_ban || '').trim(),
+                num_cta: (c.num_cta || '').trim(),
+                co_mone: (c.co_mone || '').trim()
+            });
+        }
+
+        const tarjetasMap = new Map();
+        for (const t of qTarjetas.recordset || []) {
+            const coTar = (t.co_tar || '').trim();
+            if (!coTar) continue;
+            tarjetasMap.set(coTar, (t.des_tar || '').trim());
+        }
+
+        const bankKeywords = ['BANESCO', 'MERCANTIL', 'VENEZUELA', 'PROVINCIAL', 'CARIBE', 'TESORO', 'BANPLUS', 'BINANCE', 'ZELLE'];
+        const matchBankByDescription = (desc) => {
+            const upper = (desc || '').toUpperCase();
+            if (!upper) return null;
+            for (const kw of bankKeywords) {
+                if (upper.includes(kw)) {
+                    const hit = bancosList.find(b => b.upper.includes(kw));
+                    if (hit) return hit;
+                }
+            }
+            return null;
+        };
+
+        const mergedRowsMap = new Map();
+        for (const row of resData.recordset || []) {
+            const usuario = (row.usuario || '').trim();
+            const formaPag = (row.forma_pag || '').trim().toUpperCase();
+            const detalle = (row.detalle || '').trim();
+            const coBanRow = (row.co_ban_row || '').trim();
+
+            let bancoCodigo = '';
+            let bancoNombre = '';
+            let cuentaDesc = '';
+            let cuentaMoneda = '';
+
+            if (formaPag !== 'EF') {
+                if (formaPag === 'TJ') {
+                    const desTar = tarjetasMap.get(detalle) || '';
+                    const cbTar = cuentasMap.get(detalle);
+                    if (cbTar && cbTar.co_ban) {
+                        bancoCodigo = cbTar.co_ban;
+                        bancoNombre = bancosMap.get(cbTar.co_ban) || desTar || cbTar.co_ban;
+                        cuentaMoneda = cbTar.co_mone || 'BS';
+                    } else {
+                        const matched = matchBankByDescription(desTar);
+                        if (matched) {
+                            bancoCodigo = matched.co_ban;
+                            bancoNombre = matched.des_ban;
+                        } else if (coBanRow && bancosMap.has(coBanRow)) {
+                            bancoCodigo = coBanRow;
+                            bancoNombre = bancosMap.get(coBanRow);
+                        } else {
+                            bancoCodigo = detalle;
+                            bancoNombre = desTar || detalle || 'SIN BANCO';
+                        }
+                        cuentaMoneda = cbTar?.co_mone || 'BS';
+                    }
+                    cuentaDesc = desTar || detalle;
+                } else {
+                    const cb = cuentasMap.get(detalle);
+                    if (cb) {
+                        bancoCodigo = cb.co_ban;
+                        bancoNombre = bancosMap.get(cb.co_ban) || cb.co_ban || detalle || 'SIN BANCO';
+                        cuentaDesc = cb.num_cta || '';
+                        cuentaMoneda = cb.co_mone || 'BS';
+                    } else if (coBanRow) {
+                        bancoCodigo = coBanRow;
+                        bancoNombre = bancosMap.get(coBanRow) || coBanRow;
+                        cuentaMoneda = 'BS';
+                    } else {
+                        bancoCodigo = '';
+                        bancoNombre = detalle || 'SIN BANCO';
+                        cuentaMoneda = 'BS';
+                    }
+                }
+            }
+
+            const mergeKey = `${usuario}|${formaPag}|${detalle}|${bancoCodigo}|${bancoNombre}|${cuentaMoneda}`;
+            const prev = mergedRowsMap.get(mergeKey);
+            const ops = Number(row.operaciones || 0);
+            const totalBs = Number(row.total_bs || 0);
+            const totalUsd = Number(row.total_usd || 0);
+
+            if (prev) {
+                prev.operaciones += ops;
+                prev.total_bs += totalBs;
+                prev.total_usd += totalUsd;
+            } else {
+                mergedRowsMap.set(mergeKey, {
+                    usuario,
+                    forma_pag: formaPag,
+                    detalle,
+                    banco_codigo: bancoCodigo,
+                    banco_nombre: bancoNombre,
+                    cuenta_desc: cuentaDesc,
+                    cuenta_moneda: cuentaMoneda,
+                    operaciones: ops,
+                    total_bs: totalBs,
+                    total_usd: totalUsd
+                });
+            }
+        }
+
+        const rows = Array.from(mergedRowsMap.values())
+            .map(item => ({
+                ...item,
+                total_bs: Number(item.total_bs.toFixed(2)),
+                total_usd: Number(item.total_usd.toFixed(2))
+            }))
+            .sort((a, b) =>
+                a.banco_nombre.localeCompare(b.banco_nombre) ||
+                a.usuario.localeCompare(b.usuario) ||
+                a.forma_pag.localeCompare(b.forma_pag) ||
+                a.detalle.localeCompare(b.detalle)
+            );
 
         return res.status(200).json({
             success: true,
             tasa_dia: tasaDia,
+            fecha_desde: fDesde,
+            fecha_hasta: fHasta,
             criterio: crit,
             data: rows
         });
