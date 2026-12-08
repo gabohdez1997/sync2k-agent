@@ -3,6 +3,7 @@ const router = express.Router();
 const { sql, getPool, getServers } = require('../db');
 const { executeWrite, writeResponse, paginatedResponse, padProfit } = require('../helpers/multiSede');
 const { getProximoConsecutivo } = require('../helpers/consecutivos');
+const { syncSaldoBanco } = require('../helpers/bancoSaldo');
 
 /**
  * Obtiene el tipo de documento Profit ('IVAN' para débito, 'IVAP' para N/CR) y su próximo consecutivo.
@@ -522,6 +523,161 @@ router.get('/facturas/pendientes', async (req, res) => {
     }
 });
 
+// --- LISTAR ANTICIPOS DE CLIENTES (AJNM) ---
+router.get('/anticipos', async (req, res) => {
+    try {
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 15;
+        const { sede, search, co_cli, co_us_in, fec_d, fec_h, estado = 'disponibles' } = req.query;
+
+        const servers = getServers();
+        const targets = sede ? servers.filter(s => s.id === sede) : servers;
+
+        const allData = await Promise.all(targets.map(async (srv) => {
+            try {
+                const pool = await getPool(srv.id, req.sqlAuth);
+                const request = pool.request();
+                const whereClauses = ["LTRIM(RTRIM(d.co_tipo_doc)) = 'AJNM'"];
+
+                const estadoNorm = String(estado || 'disponibles').trim().toLowerCase();
+                if (estadoNorm === 'disponibles') {
+                    whereClauses.push('d.anulado = 0 AND d.saldo > 0.01');
+                } else if (estadoNorm === 'aplicados') {
+                    whereClauses.push('d.anulado = 0 AND d.saldo <= 0.01');
+                } else if (estadoNorm === 'anulados') {
+                    whereClauses.push('d.anulado = 1');
+                }
+
+                if (co_cli) {
+                    request.input('co_cli_filter', sql.VarChar, String(co_cli).trim());
+                    whereClauses.push('LTRIM(RTRIM(d.co_cli)) = @co_cli_filter');
+                }
+
+                if (co_us_in) {
+                    request.input('co_us_in_filter', sql.VarChar, String(co_us_in).trim().toUpperCase());
+                    whereClauses.push('LTRIM(RTRIM(d.co_us_in)) = @co_us_in_filter');
+                }
+
+                if (fec_d) {
+                    request.input('fec_d', sql.SmallDateTime, fec_d);
+                    whereClauses.push('d.fe_us_in >= @fec_d');
+                }
+
+                if (fec_h) {
+                    request.input('fec_h', sql.SmallDateTime, fec_h);
+                    whereClauses.push('d.fe_us_in < DATEADD(day, 1, @fec_h)');
+                }
+
+                if (search) {
+                    request.input('search_adv', sql.VarChar, `%${String(search).trim()}%`);
+                    whereClauses.push(`(
+                        d.nro_doc LIKE @search_adv
+                        OR d.co_cli LIKE @search_adv
+                        OR cl.cli_des LIKE @search_adv
+                        OR cl.rif LIKE @search_adv
+                        OR d.nro_orig LIKE @search_adv
+                        OR d.observa LIKE @search_adv
+                    )`);
+                }
+
+                const result = await request.query(`
+                    SELECT RTRIM(d.co_tipo_doc) AS co_tipo_doc,
+                           RTRIM(d.nro_doc) AS nro_doc,
+                           RTRIM(d.co_cli) AS co_cli,
+                           RTRIM(ISNULL(cl.cli_des, '')) AS cli_des,
+                           RTRIM(ISNULL(cl.rif, '')) AS rif,
+                           d.fec_emis,
+                           d.fe_us_in,
+                           RTRIM(d.co_mone) AS co_mone,
+                           eff.tasa AS tasa,
+                           d.total_neto,
+                           d.saldo,
+                           ROUND(d.total_neto / CASE WHEN eff.tasa > 0 THEN eff.tasa ELSE 1 END, 2) AS total_usd,
+                           ROUND(d.saldo / CASE WHEN eff.tasa > 0 THEN eff.tasa ELSE 1 END, 2) AS saldo_usd,
+                           RTRIM(ISNULL(d.observa, '')) AS observa,
+                           d.anulado,
+                           RTRIM(ISNULL(d.doc_orig, '')) AS doc_orig,
+                           RTRIM(ISNULL(d.nro_orig, '')) AS nro_orig,
+                           RTRIM(ISNULL(d.co_us_in, '')) AS co_us_in,
+                           (
+                               SELECT TOP 1 RTRIM(tp.mov_num_b)
+                               FROM saCobroTPReng tp
+                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                                 AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                 AND NULLIF(LTRIM(RTRIM(tp.mov_num_b)), '') IS NOT NULL
+                               ORDER BY tp.reng_num
+                           ) AS mov_num_b,
+                           (
+                               SELECT TOP 1 RTRIM(tp.mov_num_c)
+                               FROM saCobroTPReng tp
+                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                                 AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                 AND NULLIF(LTRIM(RTRIM(tp.mov_num_c)), '') IS NOT NULL
+                               ORDER BY tp.reng_num
+                           ) AS mov_num_c,
+                           (
+                               SELECT TOP 1 RTRIM(tp.cod_cta)
+                               FROM saCobroTPReng tp
+                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                                 AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                 AND NULLIF(LTRIM(RTRIM(tp.cod_cta)), '') IS NOT NULL
+                               ORDER BY tp.reng_num
+                           ) AS cod_cta,
+                           (
+                               SELECT TOP 1 RTRIM(tp.cod_caja)
+                               FROM saCobroTPReng tp
+                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                                 AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                 AND NULLIF(LTRIM(RTRIM(tp.cod_caja)), '') IS NOT NULL
+                               ORDER BY tp.reng_num
+                           ) AS cod_caja,
+                           (
+                               SELECT TOP 1 RTRIM(tp.forma_pag)
+                               FROM saCobroTPReng tp
+                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                                 AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                               ORDER BY tp.reng_num
+                           ) AS forma_pag
+                    FROM saDocumentoVenta d
+                    LEFT JOIN saCliente cl ON d.co_cli = cl.co_cli
+                    CROSS APPLY (
+                        SELECT CASE
+                            WHEN ISNULL(d.tasa, 0) > 1.000001 THEN d.tasa
+                            ELSE ISNULL(
+                                (
+                                    SELECT TOP 1 t.tasa_v
+                                    FROM saTasa t
+                                    WHERE LTRIM(RTRIM(t.co_mone)) IN ('USD', 'US$', 'US')
+                                      AND CONVERT(VARCHAR(10), t.fecha, 120) <= CONVERT(VARCHAR(10), d.fec_emis, 120)
+                                    ORDER BY t.fecha DESC
+                                ),
+                                1.0
+                            )
+                        END AS tasa
+                    ) eff
+                    WHERE ${whereClauses.join(' AND ')}
+                    ORDER BY d.fe_us_in DESC, d.nro_doc DESC
+                `);
+
+                return result.recordset.map(r => ({
+                    ...r,
+                    sede_id: srv.id,
+                    sede_nombre: srv.name
+                }));
+            } catch (e) {
+                console.error(`[COBROS-ANTICIPOS] Error en sede ${srv.id}:`, e.message);
+                return [];
+            }
+        }));
+
+        const combined = [].concat(...allData);
+        combined.sort((a, b) => new Date(b.fe_us_in || b.fec_emis) - new Date(a.fe_us_in || a.fec_emis));
+        return paginatedResponse(res, combined, page, limit);
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Error al consultar anticipos.', error: error.message });
+    }
+});
+
 // --- OBTENER DETALLE ---
 router.get('/:cob_num', async (req, res) => {
     try {
@@ -808,6 +964,43 @@ router.post('/:cob_num/anular', async (req, res) => {
                 throw new Error(`El cobro ${cob_num} ya está anulado.`);
             }
 
+            // Verificar si este cobro generó un anticipo (AJNM/ADEL) que ya fue aplicado o consumido en otro cobro activo
+            const resAdvUsed = await pool.request()
+                .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                .query(`
+                    SELECT RTRIM(dv.co_tipo_doc) AS co_tipo_doc,
+                           RTRIM(dv.nro_doc) AS nro_doc,
+                           dv.saldo,
+                           dv.total_neto
+                    FROM saDocumentoVenta dv
+                    WHERE LTRIM(RTRIM(ISNULL(dv.doc_orig, ''))) IN ('COBRO', 'COB')
+                      AND LTRIM(RTRIM(ISNULL(dv.nro_orig, ''))) = LTRIM(RTRIM(@cob_num))
+                      AND LTRIM(RTRIM(dv.co_tipo_doc)) IN ('AJNM', 'ADEL')
+                      AND dv.anulado = 0
+                `);
+            for (const adv of resAdvUsed.recordset) {
+                const resOther = await pool.request()
+                    .input('co_tipo_doc', sql.Char(6), padProfit(adv.co_tipo_doc, 6))
+                    .input('nro_doc', sql.Char(20), padProfit(adv.nro_doc, 20))
+                    .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                    .query(`
+                        SELECT TOP 1 RTRIM(r.cob_num) AS used_cob_num
+                        FROM saCobroDocReng r
+                        INNER JOIN saCobro c ON c.cob_num = r.cob_num
+                        WHERE LTRIM(RTRIM(r.co_tipo_doc)) = LTRIM(RTRIM(@co_tipo_doc))
+                          AND LTRIM(RTRIM(r.nro_doc)) = LTRIM(RTRIM(@nro_doc))
+                          AND LTRIM(RTRIM(r.cob_num)) <> LTRIM(RTRIM(@cob_num))
+                          AND c.anulado = 0
+                          AND ABS(ISNULL(r.mont_cob, 0)) > 0.001
+                    `);
+                if (resOther.recordset.length > 0) {
+                    throw new Error(`No se puede anular: el anticipo ${adv.co_tipo_doc} ${adv.nro_doc} generado por este cobro ya fue aplicado en el cobro ${resOther.recordset[0].used_cob_num}.`);
+                }
+                if (Number(adv.saldo || 0) < Number(adv.total_neto || 0) - 0.01) {
+                    throw new Error(`No se puede anular: el anticipo ${adv.co_tipo_doc} ${adv.nro_doc} ya fue consumido total o parcialmente.`);
+                }
+            }
+
             // Fetch detail lines of paid documents
             const resReng = await pool.request()
                 .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
@@ -897,7 +1090,18 @@ router.post('/:cob_num/anular', async (req, res) => {
                     .input('sTrasnfe', sql.Char(1), null)
                     .execute('pv_ActualizarMovCajaAsocCobroAnular');
 
-                // 5. Anular movimientos de banco asociados
+                // 5. Anular movimientos de banco asociados y recalcular saSaldoBanco
+                const resAffectedBankCtas = await transaction.request()
+                    .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                    .query(`
+                        SELECT DISTINCT RTRIM(cod_cta) AS cod_cta
+                        FROM saMovimientoBanco
+                        WHERE LTRIM(RTRIM(cob_pag)) = LTRIM(RTRIM(@cob_num))
+                          AND origen = 'COB'
+                          AND anulado = 0
+                          AND NULLIF(LTRIM(RTRIM(cod_cta)), '') IS NOT NULL
+                    `);
+
                 await transaction.request()
                     .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
                     .input('auditUser', sql.Char(6), padProfit(auditUser, 6))
@@ -908,6 +1112,10 @@ router.post('/:cob_num/anular', async (req, res) => {
                             co_us_mo = @auditUser
                         WHERE LTRIM(RTRIM(cob_pag)) = LTRIM(RTRIM(@cob_num)) AND origen = 'COB'
                     `);
+
+                for (const row of resAffectedBankCtas.recordset) {
+                    await syncSaldoBanco(transaction, row.cod_cta);
+                }
 
                 await transaction.commit();
                 return { success: true, cob_num: cob_num };
@@ -926,10 +1134,22 @@ router.post('/:cob_num/anular', async (req, res) => {
 // --- GUARDAR COBRO ---
 router.post('/', async (req, res) => {
     const data = req.body;
-    console.log("📥 [AGENT] Recibiendo Cobro (SAVE):", JSON.stringify({ ...data, renglones: data.renglones?.length, formas_pago: data.formas_pago?.length }, null, 2));
+    const isDirectAdvance = Boolean(data.is_advance);
+    const renglonesInput = Array.isArray(data.renglones) ? data.renglones : [];
+    console.log("📥 [AGENT] Recibiendo Cobro (SAVE):", JSON.stringify({ ...data, is_advance: isDirectAdvance, renglones: renglonesInput.length, formas_pago: data.formas_pago?.length }, null, 2));
 
-    if (!data.co_cli || !data.renglones || !data.formas_pago) {
+    if (!data.co_cli || !data.formas_pago || (!isDirectAdvance && !Array.isArray(data.renglones))) {
         return res.status(400).json({ success: false, message: 'Campos obligatorios: co_cli, renglones, formas_pago' });
+    }
+
+    if (isDirectAdvance) {
+        const totalCheckBs = (Array.isArray(data.formas_pago) ? data.formas_pago : []).reduce(
+            (acc, fp) => acc + Math.abs(Number(fp.mont_doc || fp.monto || 0)),
+            0
+        );
+        if (!(totalCheckBs > 0.01)) {
+            return res.status(400).json({ success: false, message: 'Para registrar un anticipo debe indicar al menos una forma de pago con monto mayor a 0.' });
+        }
     }
 
     const outcome = await executeWrite(req.query.sede || null, req.sqlAuth, async (pool, srv) => {
@@ -982,8 +1202,8 @@ router.post('/', async (req, res) => {
 
             // 2. Determinar el vendedor efectivo de la factura cobrada
             let effectiveCoVen = (data.co_ven && data.co_ven.trim() !== '' && data.co_ven.trim() !== '01') ? data.co_ven.trim() : null;
-            if (!effectiveCoVen && data.renglones && Array.isArray(data.renglones) && data.renglones.length > 0) {
-                const targetLine = data.renglones.find(r => r.co_tipo_doc?.trim()?.toUpperCase() === 'FACT' || r.nro_doc);
+            if (!effectiveCoVen && renglonesInput.length > 0) {
+                const targetLine = renglonesInput.find(r => r.co_tipo_doc?.trim()?.toUpperCase() === 'FACT' || r.nro_doc);
                 if (targetLine && targetLine.nro_doc) {
                     try {
                         const rVen = await transaction.request()
@@ -1022,11 +1242,9 @@ router.post('/', async (req, res) => {
             rH.input('bAnulado', sql.Bit, 0);
 
             let totalAbonoBs = 0;
-            if (data.renglones && Array.isArray(data.renglones)) {
-                data.renglones.forEach((line) => {
-                    totalAbonoBs += Number(line.mont_cob || 0);
-                });
-            }
+            renglonesInput.forEach((line) => {
+                totalAbonoBs += Number(line.mont_cob || 0);
+            });
 
             let totalFormasPagoBs = 0;
             if (data.formas_pago && Array.isArray(data.formas_pago)) {
@@ -1045,7 +1263,8 @@ router.post('/', async (req, res) => {
             }
             rH.input('deMonto', sql.Decimal(18, 2), finalMontoHeader);
             rH.input('sDis_cen', sql.VarChar(sql.MAX), null);
-            rH.input('sDescrip', sql.VarChar(60), (data.descrip || 'COBRO DE CLIENTE').substring(0, 60));
+            const defaultDescrip = isDirectAdvance ? `ANTICIPO CLIENTE ${data.co_cli}` : 'COBRO DE CLIENTE';
+            rH.input('sDescrip', sql.VarChar(60), ((data.descrip && String(data.descrip).trim()) ? String(data.descrip).trim() : defaultDescrip).substring(0, 60));
             rH.input('sCo_Us_In', sql.Char(6), padProfit(auditUser, 6));
             rH.input('sCo_Sucu_In', sql.Char(6), padProfit(sucuCode, 6));
             rH.input('sRevisado', sql.Char(1), null);
@@ -1061,11 +1280,11 @@ router.post('/', async (req, res) => {
             // Primero insertamos los registros de débito (FACT, NDEB, etc.) para generar los rowguid Padres
             const parentTypes = ['FACT', 'NDEB', 'N/DB', 'GIRO', 'AJPA', 'AJPM'];
             const creditDocTypes = ['N/CR', 'AJNA', 'AJNM', 'ADEL'];
-            const parentLines = data.renglones.filter(r => parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
-            const childLines = data.renglones.filter(r => !parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
+            const parentLines = renglonesInput.filter(r => parentTypes.includes((r.co_tipo_doc || '').trim().toUpperCase()));
+            const childLines = renglonesInput.filter(r => !parentTypes.includes((r.co_tipo_doc || '').trim().toUpperCase()));
 
             // 2.3 Procesar Retención de Timbre Fiscal 1x1000 (AJNM) para Entes Gubernamentales
-            if (data.timbre_fiscal && (data.timbre_fiscal.aplicar || Number(data.timbre_fiscal.monto_bs) > 0.01)) {
+            if (!isDirectAdvance && data.timbre_fiscal && (data.timbre_fiscal.aplicar || Number(data.timbre_fiscal.monto_bs) > 0.01)) {
                 const timbreMontoBs = Math.round((Number(data.timbre_fiscal.monto_bs) || 0) * 100) / 100;
                 if (timbreMontoBs > 0.01) {
                     const corrAj = await getProximoConsecutivo({
@@ -1832,18 +2051,18 @@ router.post('/', async (req, res) => {
             }
 
             // 3.3 Procesar Ajuste por Saldo a Favor / Diferencia del Cliente (AJNM o AJPM)
-            if (data.ajuste_diferencia && (data.ajuste_diferencia.tipo === 'AJNM' || data.ajuste_diferencia.tipo === 'AJPM')) {
+            if (!isDirectAdvance && data.ajuste_diferencia && (data.ajuste_diferencia.tipo === 'AJNM' || data.ajuste_diferencia.tipo === 'AJPM')) {
                 const ajTipo = data.ajuste_diferencia.tipo;
                 const ajMontoBs = Math.abs(Number(data.ajuste_diferencia.monto_bs) || 0);
 
                 // Validaciones de integridad contable simétricas:
                 // 1. No generar AJNM si ya hay documentos de crédito seleccionados (N/CR, AJNM, AJNA, ADEL)
-                const hasExistingCreditDoc = (data.renglones || []).some(r => {
+                const hasExistingCreditDoc = renglonesInput.some(r => {
                     const t = (r.co_tipo_doc || '').trim().toUpperCase();
                     return ['N/CR', 'NCR', 'AJNM', 'AJNA', 'ADEL'].includes(t);
                 });
                 // 2. No generar AJPM si ya hay documentos de ajuste positivo seleccionados (AJPM, AJPA)
-                const hasExistingPosAdj = (data.renglones || []).some(r => {
+                const hasExistingPosAdj = renglonesInput.some(r => {
                     const t = (r.co_tipo_doc || '').trim().toUpperCase();
                     return ['AJPM', 'AJPA'].includes(t);
                 });
@@ -1944,6 +2163,118 @@ router.post('/', async (req, res) => {
                 }
             }
 
+            // 3.4 Anticipo Directo de Cliente (AJNM sin documento factura previo)
+            let createdAdvanceDoc = null;
+            if (isDirectAdvance) {
+                const advMontoBs = Math.round(totalFormasPagoBs * 100) / 100;
+                if (advMontoBs > 0.01) {
+                    let ajDocNum = null;
+                    for (let attempt = 0; attempt < 10; attempt++) {
+                        const corrAj = await getProximoConsecutivo({
+                            runner: transaction,
+                            co_tipo_serie: 'V012',
+                            co_consecutivos: ['DOC_VEN_AJNM'],
+                            co_sucur: sucuCode,
+                            table: 'saDocumentoVenta',
+                            col: 'nro_doc'
+                        });
+                        const candidate = String(corrAj.docNum || '').trim();
+                        if (!candidate) continue;
+                        const chk = await transaction.request()
+                            .input('nro_doc', sql.Char(20), padProfit(candidate, 20))
+                            .query(`
+                                SELECT 1 AS ex
+                                FROM saDocumentoVenta
+                                WHERE LTRIM(RTRIM(co_tipo_doc)) = 'AJNM'
+                                  AND LTRIM(RTRIM(nro_doc)) = LTRIM(RTRIM(@nro_doc))
+                            `);
+                        if (chk.recordset.length === 0) {
+                            ajDocNum = candidate;
+                            break;
+                        }
+                    }
+                    if (!ajDocNum) {
+                        throw new Error('No se pudo asignar un número único de AJNM para el anticipo.');
+                    }
+
+                    const advObserva = String(data.observa_anticipo || data.descrip || `ANTICIPO DE CLIENTE COBRO N° ${cobNum}`).trim().substring(0, 120);
+
+                    await transaction.request()
+                        .input('co_tipo_doc', sql.Char(6), padProfit('AJNM', 6))
+                        .input('nro_doc', sql.Char(20), padProfit(ajDocNum, 20))
+                        .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
+                        .input('co_ven', sql.Char(6), padProfit(effectiveCoVen || '01', 6))
+                        .input('co_mone', sql.Char(6), padProfit(collectionMone, 6))
+                        .input('tasa', sql.Decimal(21, 8), Number(data.tasa || 1))
+                        .input('observa', sql.VarChar(120), advObserva)
+                        .input('fec_doc', sql.SmallDateTime, tsDate)
+                        .input('doc_orig', sql.Char(6), padProfit('COBRO', 6))
+                        .input('tipo_origen', sql.Int, 0)
+                        .input('nro_orig', sql.VarChar(20), cobNum)
+                        .input('total_bruto', sql.Decimal(18, 2), advMontoBs)
+                        .input('total_neto', sql.Decimal(18, 2), advMontoBs)
+                        .input('saldo', sql.Decimal(18, 2), advMontoBs)
+                        .input('co_us_in', sql.Char(6), padProfit(auditUser, 6))
+                        .input('co_sucu_in', sql.Char(6), padProfit(sucuCode, 6))
+                        .query(`
+                            INSERT INTO saDocumentoVenta (
+                                co_tipo_doc, nro_doc, co_cli, co_ven, co_mone, tasa, observa,
+                                fec_reg, fec_emis, fec_venc, anulado, aut, contrib,
+                                doc_orig, tipo_origen, nro_orig, saldo, total_bruto,
+                                total_neto, monto_imp, monto_imp2, monto_imp3, porc_imp, porc_imp2, porc_imp3,
+                                comis1, comis2, comis3, comis4, comis5, comis6, adicional, ven_ter,
+                                otros1, otros2, otros3, n_control, co_us_in, co_sucu_in, fe_us_in,
+                                co_us_mo, co_sucu_mo, fe_us_mo, rowguid,
+                                monto_desc_glob, monto_reca
+                            ) VALUES (
+                                @co_tipo_doc, @nro_doc, @co_cli, @co_ven, @co_mone, @tasa, @observa,
+                                @fec_doc, @fec_doc, @fec_doc, 0, 1, 0,
+                                @doc_orig, @tipo_origen, @nro_orig, @saldo, @total_bruto,
+                                @total_neto, 0, 0, 0, 0, 0, 0,
+                                0, 0, 0, 0, 0, 0, 0, 0,
+                                0, 0, 0, @nro_doc, @co_us_in, @co_sucu_in, GETDATE(),
+                                @co_us_in, @co_sucu_in, GETDATE(), NEWID(),
+                                0.00, 0.00
+                            )
+                        `);
+
+                    const advRengNum = nextRengNum++;
+                    const advRengGuidResult = await transaction.request().query('SELECT NEWID() AS guid');
+                    const advRengGuid = advRengGuidResult.recordset[0].guid;
+
+                    // En Profit Plus (pValidarSaldoDocumentoVenta / VALCON), SaldoReal = total_neto - SUM(saCobroDocReng.mont_cob).
+                    // El renglón enlace del anticipo generado debe ir con mont_cob = 0.00 para mantener saldo 100% disponible.
+                    await transaction.request()
+                        .input('reng_num', sql.Int, advRengNum)
+                        .input('cob_num', sql.Char(20), padProfit(cobNum, 20))
+                        .input('co_tipo_doc', sql.Char(6), padProfit('AJNM', 6))
+                        .input('nro_doc', sql.Char(20), padProfit(ajDocNum, 20))
+                        .input('mont_cob', sql.Decimal(18, 2), 0.00)
+                        .input('co_sucu_in', sql.Char(6), padProfit(sucuCode, 6))
+                        .input('co_us_in', sql.Char(6), padProfit(auditUser, 6))
+                        .input('rowguid', sql.UniqueIdentifier, advRengGuid)
+                        .query(`
+                            INSERT INTO saCobroDocReng (
+                                reng_num, cob_num, co_tipo_doc, nro_doc, mont_cob,
+                                dpcobro_porc_desc, dpcobro_monto, monto_retencion_iva, monto_retencion,
+                                co_sucu_in, co_us_in, fe_us_in, co_sucu_mo, co_us_mo, fe_us_mo, rowguid
+                            ) VALUES (
+                                @reng_num, @cob_num, @co_tipo_doc, @nro_doc, @mont_cob,
+                                0.00, 0.00, 0.00, 0.00,
+                                @co_sucu_in, @co_us_in, GETDATE(), @co_sucu_in, @co_us_in, GETDATE(), @rowguid
+                            )
+                        `);
+
+                    createdAdvanceDoc = {
+                        co_tipo_doc: 'AJNM',
+                        nro_doc: ajDocNum,
+                        saldo: advMontoBs
+                    };
+
+                    console.log(`✨ [COBROS] Anticipo directo AJNM ${ajDocNum} (${advMontoBs} Bs) generado para cobro ${cobNum}`);
+                }
+            }
+
             // Usar la caja '02' (Bolívares) por defecto para el renglón dummy de cobro neto a 0,00
             const dummyCaja = '02';
 
@@ -1960,6 +2291,10 @@ router.post('/', async (req, res) => {
                     mont_doc: 0,
                     fecha_che: null
                   }];
+
+            const touchedBankAccounts = new Set();
+            const movsBanco = [];
+            const movsCaja = [];
 
             // 4. Insertar Formas de Pago (saCobroTPReng) y crear movimientos en Caja/Banco
             for (let i = 0; i < activeFormasPago.length; i++) {
@@ -2001,7 +2336,7 @@ router.post('/', async (req, res) => {
                         const rMovC = new sql.Request(transaction);
                         rMovC.input('sMov_Num', sql.Char(20), padProfit(movNumC, 20));
                         rMovC.input('sdFecha', sql.SmallDateTime, tsDate);
-                        rMovC.input('sDescrip', sql.VarChar(60), (`INGR. COBRO ${cobNum} - ${data.co_cli}`).substring(0, 60));
+                        rMovC.input('sDescrip', sql.VarChar(60), (`${isDirectAdvance ? 'ANTICIPO' : 'INGR. COBRO'} ${cobNum} - ${data.co_cli}`).substring(0, 60));
                         rMovC.input('sCod_Caja', sql.Char(6), padProfit(tp.cod_caja, 6));
                         rMovC.input('deTasa', sql.Decimal(21, 8), isUSDcaja ? rate : 1);
                         rMovC.input('sTipo_Mov', sql.Char(2), 'I');
@@ -2026,6 +2361,12 @@ router.post('/', async (req, res) => {
                         rMovC.input('sTrasnfe', sql.Char(1), null);
 
                         await rMovC.execute('pInsertarMovimientoCaja');
+                        movsCaja.push({
+                            mov_num: movNumC,
+                            cod_caja: String(tp.cod_caja || '').trim(),
+                            forma_pag: tp.forma_pag,
+                            monto: finalMontoCaja
+                        });
                     }
 
                 } else if (isBankForma) {
@@ -2062,7 +2403,7 @@ router.post('/', async (req, res) => {
                         // Crear Movimiento de Banco
                         const rMovB = new sql.Request(transaction);
                         rMovB.input('sMov_Num', sql.Char(20), padProfit(movNumB, 20));
-                        rMovB.input('sDescrip', sql.VarChar(160), (`INGR. COBRO ${cobNum} - ${data.co_cli}`).substring(0, 160));
+                        rMovB.input('sDescrip', sql.VarChar(160), (`${isDirectAdvance ? 'ANTICIPO' : 'INGR. COBRO'} ${cobNum} - ${data.co_cli}`).substring(0, 160));
                         rMovB.input('sCod_Cta', sql.Char(6), padProfit(tp.cod_cta, 6));
                         rMovB.input('sdFecha', sql.SmallDateTime, tpFechaChe);
                         rMovB.input('deTasa', sql.Decimal(21, 8), isUSDcuenta ? rate : 1);
@@ -2087,6 +2428,16 @@ router.post('/', async (req, res) => {
                         rMovB.input('sTrasnfe', sql.Char(1), null);
 
                         await rMovB.execute('pInsertarMovimientoBanco');
+                        const cleanCta = String(tp.cod_cta || '').trim();
+                        if (cleanCta) {
+                            touchedBankAccounts.add(cleanCta);
+                        }
+                        movsBanco.push({
+                            mov_num: movNumB,
+                            cod_cta: cleanCta,
+                            tipo_op: tipoOp,
+                            monto: finalMontoBanco
+                        });
                     }
                 }
 
@@ -2121,8 +2472,18 @@ router.post('/', async (req, res) => {
                     `);
             }
 
+            for (const cta of touchedBankAccounts) {
+                await syncSaldoBanco(transaction, cta);
+            }
+
             await transaction.commit();
-            return { success: true, doc_num: cobNum };
+            return {
+                success: true,
+                doc_num: cobNum,
+                ...(createdAdvanceDoc ? { advance_doc: createdAdvanceDoc } : {}),
+                ...(movsBanco.length > 0 ? { mov_ban: movsBanco[0].mov_num, movs_banco: movsBanco } : {}),
+                ...(movsCaja.length > 0 ? { mov_caja: movsCaja[0].mov_num, movs_caja: movsCaja } : {})
+            };
 
         } catch (err) {
             if (transaction._aborted === false) await transaction.rollback();
@@ -2320,11 +2681,9 @@ router.put('/:cob_num', async (req, res) => {
             const rateCobro = Number(data.tasa || 1);
 
             let totalAbonoBs = 0;
-            if (data.renglones && Array.isArray(data.renglones)) {
-                data.renglones.forEach((line) => {
-                    totalAbonoBs += Number(line.mont_cob || 0);
-                });
-            }
+            renglonesInput.forEach((line) => {
+                totalAbonoBs += Number(line.mont_cob || 0);
+            });
 
             let totalFormasPagoBs = 0;
             if (data.formas_pago && Array.isArray(data.formas_pago)) {
@@ -3085,6 +3444,12 @@ router.put('/:cob_num', async (req, res) => {
                         rMovC.input('sTrasnfe', sql.Char(1), null);
 
                         await rMovC.execute('pInsertarMovimientoCaja');
+                        movsCaja.push({
+                            mov_num: movNumC,
+                            cod_caja: String(tp.cod_caja || '').trim(),
+                            forma_pag: tp.forma_pag,
+                            monto: finalMontoCaja
+                        });
                     }
 
                 } else if (isBankForma) {
@@ -3142,6 +3507,16 @@ router.put('/:cob_num', async (req, res) => {
                         rMovB.input('sTrasnfe', sql.Char(1), null);
 
                         await rMovB.execute('pInsertarMovimientoBanco');
+                        const cleanCta = String(tp.cod_cta || '').trim();
+                        if (cleanCta) {
+                            touchedBankAccounts.add(cleanCta);
+                        }
+                        movsBanco.push({
+                            mov_num: movNumB,
+                            cod_cta: cleanCta,
+                            tipo_op: tipoOp,
+                            monto: finalMontoBanco
+                        });
                     }
                 }
 
@@ -3369,6 +3744,43 @@ const eliminarCobroHandler = async (req, res) => {
             const sucuCode = cob.co_sucu_in || '01';
             const auditUser = (req.profitUser || 'API').substring(0, 10).toUpperCase();
 
+            // Verificar si este cobro generó un anticipo (AJNM/ADEL) que ya fue aplicado o consumido en otro cobro activo
+            const resAdvUsed = await pool.request()
+                .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                .query(`
+                    SELECT RTRIM(dv.co_tipo_doc) AS co_tipo_doc,
+                           RTRIM(dv.nro_doc) AS nro_doc,
+                           dv.saldo,
+                           dv.total_neto
+                    FROM saDocumentoVenta dv
+                    WHERE LTRIM(RTRIM(ISNULL(dv.doc_orig, ''))) IN ('COBRO', 'COB')
+                      AND LTRIM(RTRIM(ISNULL(dv.nro_orig, ''))) = LTRIM(RTRIM(@cob_num))
+                      AND LTRIM(RTRIM(dv.co_tipo_doc)) IN ('AJNM', 'ADEL')
+                      AND dv.anulado = 0
+                `);
+            for (const adv of resAdvUsed.recordset) {
+                const resOther = await pool.request()
+                    .input('co_tipo_doc', sql.Char(6), padProfit(adv.co_tipo_doc, 6))
+                    .input('nro_doc', sql.Char(20), padProfit(adv.nro_doc, 20))
+                    .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                    .query(`
+                        SELECT TOP 1 RTRIM(r.cob_num) AS used_cob_num
+                        FROM saCobroDocReng r
+                        INNER JOIN saCobro c ON c.cob_num = r.cob_num
+                        WHERE LTRIM(RTRIM(r.co_tipo_doc)) = LTRIM(RTRIM(@co_tipo_doc))
+                          AND LTRIM(RTRIM(r.nro_doc)) = LTRIM(RTRIM(@nro_doc))
+                          AND LTRIM(RTRIM(r.cob_num)) <> LTRIM(RTRIM(@cob_num))
+                          AND c.anulado = 0
+                          AND ABS(ISNULL(r.mont_cob, 0)) > 0.001
+                    `);
+                if (resOther.recordset.length > 0) {
+                    throw new Error(`No se puede eliminar: el anticipo ${adv.co_tipo_doc} ${adv.nro_doc} generado por este cobro ya fue aplicado en el cobro ${resOther.recordset[0].used_cob_num}.`);
+                }
+                if (Number(adv.saldo || 0) < Number(adv.total_neto || 0) - 0.01) {
+                    throw new Error(`No se puede eliminar: el anticipo ${adv.co_tipo_doc} ${adv.nro_doc} ya fue consumido total o parcialmente.`);
+                }
+            }
+
             // 2. Obtener renglones de documentos asociados
             const resReng = await pool.request()
                 .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
@@ -3435,13 +3847,27 @@ const eliminarCobroHandler = async (req, res) => {
                     }
                 }
 
-                // 4. Eliminar movimientos de banco asociados
+                // 4. Eliminar movimientos de banco asociados y recalcular saSaldoBanco
+                const resAffectedBankCtas = await transaction.request()
+                    .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
+                    .query(`
+                        SELECT DISTINCT RTRIM(cod_cta) AS cod_cta
+                        FROM saMovimientoBanco
+                        WHERE LTRIM(RTRIM(cob_pag)) = LTRIM(RTRIM(@cob_num))
+                          AND origen = 'COB'
+                          AND NULLIF(LTRIM(RTRIM(cod_cta)), '') IS NOT NULL
+                    `);
+
                 await transaction.request()
                     .input('cob_num', sql.Char(20), padProfit(cob_num, 20))
                     .query(`
                         DELETE FROM saMovimientoBanco
                         WHERE LTRIM(RTRIM(cob_pag)) = LTRIM(RTRIM(@cob_num)) AND origen = 'COB';
                     `);
+
+                for (const row of resAffectedBankCtas.recordset) {
+                    await syncSaldoBanco(transaction, row.cod_cta);
+                }
 
                 // 5. Eliminar renglones de retención de IVA e ISLR asociados al cobro (hijos de saCobroDocReng)
                 await transaction.request()
