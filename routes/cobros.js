@@ -602,7 +602,8 @@ router.get('/anticipos', async (req, res) => {
                            (
                                SELECT TOP 1 RTRIM(tp.mov_num_b)
                                FROM saCobroTPReng tp
-                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                               WHERE LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                 AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
                                  AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
                                  AND NULLIF(LTRIM(RTRIM(tp.mov_num_b)), '') IS NOT NULL
                                ORDER BY tp.reng_num
@@ -610,7 +611,8 @@ router.get('/anticipos', async (req, res) => {
                            (
                                SELECT TOP 1 RTRIM(tp.mov_num_c)
                                FROM saCobroTPReng tp
-                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                               WHERE LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                 AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
                                  AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
                                  AND NULLIF(LTRIM(RTRIM(tp.mov_num_c)), '') IS NOT NULL
                                ORDER BY tp.reng_num
@@ -618,7 +620,8 @@ router.get('/anticipos', async (req, res) => {
                            (
                                SELECT TOP 1 RTRIM(tp.cod_cta)
                                FROM saCobroTPReng tp
-                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                               WHERE LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                 AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
                                  AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
                                  AND NULLIF(LTRIM(RTRIM(tp.cod_cta)), '') IS NOT NULL
                                ORDER BY tp.reng_num
@@ -626,7 +629,8 @@ router.get('/anticipos', async (req, res) => {
                            (
                                SELECT TOP 1 RTRIM(tp.cod_caja)
                                FROM saCobroTPReng tp
-                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                               WHERE LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                 AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
                                  AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
                                  AND NULLIF(LTRIM(RTRIM(tp.cod_caja)), '') IS NOT NULL
                                ORDER BY tp.reng_num
@@ -634,10 +638,26 @@ router.get('/anticipos', async (req, res) => {
                            (
                                SELECT TOP 1 RTRIM(tp.forma_pag)
                                FROM saCobroTPReng tp
-                               WHERE LTRIM(RTRIM(d.doc_orig)) IN ('COBRO', 'COB')
+                               WHERE LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                 AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
                                  AND LTRIM(RTRIM(tp.cob_num)) = LTRIM(RTRIM(d.nro_orig))
                                ORDER BY tp.reng_num
-                           ) AS forma_pag
+                           ) AS forma_pag,
+                           CASE
+                               WHEN LTRIM(RTRIM(ISNULL(d.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
+                                AND NULLIF(LTRIM(RTRIM(ISNULL(d.nro_orig, ''))), '') IS NOT NULL
+                                AND EXISTS (
+                                    SELECT 1 FROM saCobro c
+                                    WHERE LTRIM(RTRIM(c.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                )
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM saCobroDocReng r
+                                    WHERE LTRIM(RTRIM(r.cob_num)) = LTRIM(RTRIM(d.nro_orig))
+                                      AND LTRIM(RTRIM(r.co_tipo_doc)) NOT IN ('AJNM', 'ADEL')
+                                )
+                               THEN CAST(1 AS BIT)
+                               ELSE CAST(0 AS BIT)
+                           END AS is_direct_advance
                     FROM saDocumentoVenta d
                     LEFT JOIN saCliente cl ON d.co_cli = cl.co_cli
                     CROSS APPLY (
@@ -2599,12 +2619,25 @@ router.put('/:cob_num', async (req, res) => {
                            ISNULL(dv.total_neto, 0) AS total_neto,
                            ISNULL(dv.saldo, 0) AS saldo
                     FROM saDocumentoVenta dv
-                    WHERE LTRIM(RTRIM(ISNULL(dv.doc_orig, ''))) IN ('COBRO', 'COB')
+                    WHERE LTRIM(RTRIM(ISNULL(dv.doc_orig, ''))) IN ('', 'COBRO', 'COB', 'COBR')
                       AND LTRIM(RTRIM(ISNULL(dv.nro_orig, ''))) = LTRIM(RTRIM(@cob_num))
                       AND LTRIM(RTRIM(dv.co_tipo_doc)) IN ('AJNM', 'ADEL')
                       AND dv.anulado = 0
                 `);
             const existingAdvanceDocs = resExistingAdv.recordset || [];
+            if (isDirectAdvance) {
+                const resNonAdvReng = await transaction.request()
+                    .input('cob_num', sql.Char(20), cobNum)
+                    .query(`
+                        SELECT TOP 1 LTRIM(RTRIM(co_tipo_doc)) AS co_tipo_doc, LTRIM(RTRIM(nro_doc)) AS nro_doc
+                        FROM saCobroDocReng
+                        WHERE cob_num = @cob_num
+                          AND LTRIM(RTRIM(co_tipo_doc)) NOT IN ('AJNM', 'ADEL')
+                    `);
+                if (resNonAdvReng.recordset.length > 0) {
+                    throw new Error(`El cobro N° ${cob_num} amortiza otros documentos (${resNonAdvReng.recordset[0].co_tipo_doc} ${resNonAdvReng.recordset[0].nro_doc}); edítelo desde Historial de Cobros.`);
+                }
+            }
             for (const adv of existingAdvanceDocs) {
                 const totalNetoAdv = Number(adv.total_neto || 0);
                 const saldoAdv = Number(adv.saldo || 0);
