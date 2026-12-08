@@ -527,22 +527,51 @@ router.get('/search', async (req, res) => {
         const limit = parseInt(req.query.limit) || 30;
 
         const FIELD_MAP = {
-            co_cli: 'co_cli', descripcion: 'cli_des', rif: 'rif',
+            co_cli: 'co_cli', descripcion: 'cli_des', cli_des: 'cli_des', rif: 'rif',
             direccion: 'direc1', telefonos: 'telefonos', email: 'email',
             co_ven: 'co_ven', co_us_in: 'co_us_in'
         };
 
-        const filters = Object.entries(req.query)
+        const rawQueryTerm = String(req.query.q || req.query.search || '').trim();
+        const rawFilters = Object.entries(req.query)
             .filter(([k, v]) => FIELD_MAP[k] && v)
-            .map(([k, v]) => ({ param: k, column: FIELD_MAP[k], value: v }));
+            .map(([k, v]) => ({ param: k, column: FIELD_MAP[k], value: String(v).trim() }));
 
-        if (!filters.length)
+        if (!rawQueryTerm && !rawFilters.length)
             return res.status(400).json({ success: false, message: 'Especifique al menos un parámetro de búsqueda.' });
 
-        const whereClause = 'WHERE cli.inactivo = 0 ' + filters.map(f => {
-            if (f.param === 'co_ven' || f.param === 'co_us_in') return `AND (LTRIM(RTRIM(cli.co_us_in)) = @${f.param} OR LTRIM(RTRIM(cli.co_ven)) = @${f.param})`;
-            return `AND cli.${f.column} LIKE '%' + @${f.param} + '%'`;
-        }).join(' ');
+        const textFilters = rawFilters.filter(f => !['co_ven', 'co_us_in'].includes(f.param));
+        const userFilters = rawFilters.filter(f => ['co_ven', 'co_us_in'].includes(f.param));
+
+        // Si se pasa q/search o múltiples campos de identidad con el mismo valor (co_cli/descripcion/rif),
+        // combinarlos con OR en lugar de AND para que coincida por código, nombre o RIF.
+        const uniqueTextValues = [...new Set(textFilters.map(f => f.value.toLowerCase()))];
+        const useOrForText = Boolean(rawQueryTerm) || (textFilters.length > 1 && uniqueTextValues.length === 1);
+
+        const sqlInputs = [];
+        let whereClause = 'WHERE cli.inactivo = 0 ';
+
+        if (rawQueryTerm) {
+            sqlInputs.push({ param: 'q_search', value: rawQueryTerm });
+            whereClause += `AND (cli.co_cli LIKE '%' + @q_search + '%' OR cli.cli_des LIKE '%' + @q_search + '%' OR cli.rif LIKE '%' + @q_search + '%') `;
+        } else if (useOrForText) {
+            const orParts = textFilters.map(f => {
+                sqlInputs.push({ param: f.param, value: f.value });
+                return `cli.${f.column} LIKE '%' + @${f.param} + '%'`;
+            });
+            whereClause += `AND (${orParts.join(' OR ')}) `;
+        } else {
+            textFilters.forEach(f => {
+                sqlInputs.push({ param: f.param, value: f.value });
+                whereClause += `AND cli.${f.column} LIKE '%' + @${f.param} + '%' `;
+            });
+        }
+
+        userFilters.forEach(f => {
+            sqlInputs.push({ param: f.param, value: f.value });
+            whereClause += `AND (LTRIM(RTRIM(cli.co_us_in)) = @${f.param} OR LTRIM(RTRIM(cli.co_ven)) = @${f.param}) `;
+        });
+
         let servers = getServers();
         if (req.query.sede_id) servers = servers.filter(s => s.id === req.query.sede_id);
         else if (req.query.sede) servers = servers.filter(s => s.id === req.query.sede);
@@ -556,13 +585,13 @@ router.get('/search', async (req, res) => {
 
                 // Fetch Total Count
                 const countReq = pool.request();
-                filters.forEach(f => countReq.input(f.param, sql.VarChar, f.value));
+                sqlInputs.forEach(f => countReq.input(f.param, sql.VarChar, f.value));
                 const countRes = await countReq.query(`SELECT COUNT(*) AS total FROM saCliente cli LEFT JOIN saVendedor v ON cli.co_ven = v.co_ven LEFT JOIN saZona z ON cli.co_zon = z.co_zon ${whereClause}`);
                 globalTotal += countRes.recordset[0].total;
 
                 // Fetch Paginated Chunk
                 const r = pool.request();
-                filters.forEach(f => r.input(f.param, sql.VarChar, f.value));
+                sqlInputs.forEach(f => r.input(f.param, sql.VarChar, f.value));
                 r.input('offset', sql.Int, offset);
                 r.input('limit', sql.Int, limit);
 
