@@ -2498,9 +2498,18 @@ router.post('/', async (req, res) => {
 router.put('/:cob_num', async (req, res) => {
     const { cob_num } = req.params;
     const data = req.body;
+    const isDirectAdvance = Boolean(data.is_advance);
+    const renglonesInput = Array.isArray(data.renglones) ? data.renglones : [];
 
-    if (!data.co_cli || !data.renglones) {
+    if (!data.co_cli || (!isDirectAdvance && !Array.isArray(data.renglones))) {
         return res.status(400).json({ success: false, message: 'Campos obligatorios: co_cli, renglones' });
+    }
+    if (isDirectAdvance) {
+        const fpTotal = (Array.isArray(data.formas_pago) ? data.formas_pago : [])
+            .reduce((acc, fp) => acc + Math.abs(Number(fp.mont_doc || fp.monto || 0)), 0);
+        if (fpTotal <= 0.01) {
+            return res.status(400).json({ success: false, message: 'El anticipo debe incluir al menos un instrumento de pago con monto mayor a 0.' });
+        }
     }
 
     const outcome = await executeWrite(req.query.sede || null, req.sqlAuth, async (pool, srv) => {
@@ -2581,6 +2590,51 @@ router.put('/:cob_num', async (req, res) => {
                 throw new Error(`El cobro N° ${cob_num} posee movimientos conciliados en banco o caja y no puede ser editado.`);
             }
 
+            // 2.1 Verificar si el cobro generó un anticipo (AJNM/ADEL) y si ya fue consumido en otro documento
+            const resExistingAdv = await transaction.request()
+                .input('cob_num', sql.Char(20), cobNum)
+                .query(`
+                    SELECT LTRIM(RTRIM(dv.co_tipo_doc)) AS co_tipo_doc,
+                           LTRIM(RTRIM(dv.nro_doc)) AS nro_doc,
+                           ISNULL(dv.total_neto, 0) AS total_neto,
+                           ISNULL(dv.saldo, 0) AS saldo
+                    FROM saDocumentoVenta dv
+                    WHERE LTRIM(RTRIM(ISNULL(dv.doc_orig, ''))) IN ('COBRO', 'COB')
+                      AND LTRIM(RTRIM(ISNULL(dv.nro_orig, ''))) = LTRIM(RTRIM(@cob_num))
+                      AND LTRIM(RTRIM(dv.co_tipo_doc)) IN ('AJNM', 'ADEL')
+                      AND dv.anulado = 0
+                `);
+            const existingAdvanceDocs = resExistingAdv.recordset || [];
+            for (const adv of existingAdvanceDocs) {
+                const totalNetoAdv = Number(adv.total_neto || 0);
+                const saldoAdv = Number(adv.saldo || 0);
+                if (totalNetoAdv > 0 && saldoAdv < totalNetoAdv - 0.01) {
+                    throw new Error(`El anticipo ${adv.co_tipo_doc} N° ${adv.nro_doc} ya fue consumido parcial o totalmente en otro documento y no puede ser editado.`);
+                }
+                const resAdvUsed = await transaction.request()
+                    .input('co_tipo_doc', sql.Char(6), padProfit(adv.co_tipo_doc, 6))
+                    .input('nro_doc', sql.Char(20), padProfit(adv.nro_doc, 20))
+                    .input('cob_num', sql.Char(20), cobNum)
+                    .query(`
+                        SELECT TOP 1 LTRIM(RTRIM(r.cob_num)) AS cob_num
+                        FROM saCobroDocReng r
+                        INNER JOIN saCobro c ON c.cob_num = r.cob_num
+                        WHERE LTRIM(RTRIM(r.co_tipo_doc)) = LTRIM(RTRIM(@co_tipo_doc))
+                          AND LTRIM(RTRIM(r.nro_doc)) = LTRIM(RTRIM(@nro_doc))
+                          AND c.anulado = 0
+                          AND LTRIM(RTRIM(r.cob_num)) <> LTRIM(RTRIM(@cob_num))
+                          AND ABS(ISNULL(r.mont_cob, 0)) > 0.001
+                    `);
+                if (resAdvUsed.recordset.length > 0) {
+                    throw new Error(`El anticipo ${adv.co_tipo_doc} N° ${adv.nro_doc} ya fue aplicado en el cobro N° ${resAdvUsed.recordset[0].cob_num} y no puede ser editado.`);
+                }
+            }
+
+            const isAdvanceUpdate = isDirectAdvance || (existingAdvanceDocs.length > 0 && renglonesInput.length === 0);
+            const touchedBankAccounts = new Set();
+            const movsBanco = [];
+            const movsCaja = [];
+
             // 3. Reversar saldos de las facturas/documentos originales amortizados (excluyendo los generados por el mismo cobro)
             const resOldReng = await transaction.request()
                 .input('cob_num', sql.Char(20), cobNum)
@@ -2621,7 +2675,7 @@ router.put('/:cob_num', async (req, res) => {
             // 4. Eliminar movimientos de Caja y Banco asociados
             const resOldTP = await transaction.request()
                 .input('cob_num', sql.Char(20), cobNum)
-                .query(`SELECT RTRIM(mov_num_c) AS mov_num_c, RTRIM(mov_num_b) AS mov_num_b FROM saCobroTPReng WHERE cob_num = @cob_num`);
+                .query(`SELECT RTRIM(mov_num_c) AS mov_num_c, RTRIM(mov_num_b) AS mov_num_b, RTRIM(cod_cta) AS cod_cta FROM saCobroTPReng WHERE cob_num = @cob_num`);
 
             for (const oldTP of resOldTP.recordset) {
                 if (oldTP.mov_num_c) {
@@ -2630,6 +2684,9 @@ router.put('/:cob_num', async (req, res) => {
                         .query(`DELETE FROM saMovimientoCaja WHERE LTRIM(RTRIM(mov_num)) = LTRIM(RTRIM(@mov_num_c))`);
                 }
                 if (oldTP.mov_num_b) {
+                    if (oldTP.cod_cta) {
+                        touchedBankAccounts.add(String(oldTP.cod_cta).trim());
+                    }
                     await transaction.request()
                         .input('mov_num_b', sql.Char(20), padProfit(oldTP.mov_num_b, 20))
                         .query(`DELETE FROM saMovimientoBanco WHERE LTRIM(RTRIM(mov_num)) = LTRIM(RTRIM(@mov_num_b))`);
@@ -2701,6 +2758,8 @@ router.put('/:cob_num', async (req, res) => {
                 finalMontoHeader = 0.00;
             }
 
+            const defaultDescrip = isAdvanceUpdate ? 'ANTICIPO CLIENTE' : 'COBRO DE CLIENTE';
+
             await transaction.request()
                 .input('cob_num', sql.Char(20), cobNum)
                 .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
@@ -2709,7 +2768,7 @@ router.put('/:cob_num', async (req, res) => {
                 .input('tasa', sql.Decimal(21, 8), rateCobro)
                 .input('fecha', sql.SmallDateTime, tsDate)
                 .input('monto', sql.Decimal(18, 2), finalMontoHeader)
-                .input('descrip', sql.VarChar(60), (data.descrip || 'COBRO DE CLIENTE').substring(0, 60))
+                .input('descrip', sql.VarChar(60), (data.descrip || defaultDescrip).substring(0, 60))
                 .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
                 .query(`
                     UPDATE saCobro
@@ -2725,7 +2784,7 @@ router.put('/:cob_num', async (req, res) => {
             const insertedRenglones = [];
 
             // 8. Re-Insertar Renglones de Documentos (saCobroDocReng)
-            const cleanRenglones = (data.renglones || []).filter(r => {
+            const cleanRenglones = isAdvanceUpdate ? [] : renglonesInput.filter(r => {
                 const type = r.co_tipo_doc ? r.co_tipo_doc.trim().toUpperCase() : '';
                 const num = r.nro_doc ? r.nro_doc.trim() : '';
                 const key = `${type}:${num}`;
@@ -2736,8 +2795,72 @@ router.put('/:cob_num', async (req, res) => {
             const parentLines = cleanRenglones.filter(r => parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
             const childLines = cleanRenglones.filter(r => !parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
 
+            // 8.0 Actualizar anticipo directo (AJNM/ADEL) si aplica
+            if (isAdvanceUpdate && existingAdvanceDocs.length > 0) {
+                const advDoc = existingAdvanceDocs[0];
+                const advMontoBs = Math.round(totalFormasPagoBs * 100) / 100;
+                const advObserva = String(data.descrip || `ANTICIPO CLIENTE COBRO N° ${cob_num}`).trim().substring(0, 120);
+
+                await transaction.request()
+                    .input('co_tipo_doc', sql.Char(6), padProfit(advDoc.co_tipo_doc, 6))
+                    .input('nro_doc', sql.Char(20), padProfit(advDoc.nro_doc, 20))
+                    .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
+                    .input('co_ven', sql.Char(6), padProfit(data.co_ven || defVen, 6))
+                    .input('co_mone', sql.Char(6), padProfit(collectionMone, 6))
+                    .input('tasa', sql.Decimal(21, 8), rateCobro)
+                    .input('observa', sql.VarChar(120), advObserva)
+                    .input('fec_doc', sql.SmallDateTime, tsDate)
+                    .input('monto_bs', sql.Decimal(18, 2), advMontoBs)
+                    .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                    .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                    .query(`
+                        UPDATE saDocumentoVenta
+                        SET co_cli = @co_cli,
+                            co_ven = @co_ven,
+                            co_mone = @co_mone,
+                            tasa = @tasa,
+                            observa = @observa,
+                            fec_reg = @fec_doc,
+                            fec_emis = @fec_doc,
+                            fec_venc = @fec_doc,
+                            total_bruto = @monto_bs,
+                            total_neto = @monto_bs,
+                            saldo = @monto_bs,
+                            co_us_mo = @co_us_mo,
+                            co_sucu_mo = @co_sucu_mo,
+                            fe_us_mo = GETDATE()
+                        WHERE LTRIM(RTRIM(co_tipo_doc)) = LTRIM(RTRIM(@co_tipo_doc))
+                          AND LTRIM(RTRIM(nro_doc)) = LTRIM(RTRIM(@nro_doc))
+                    `);
+
+                await transaction.request()
+                    .input('reng_num', sql.Int, 1)
+                    .input('cob_num', sql.Char(20), cobNum)
+                    .input('co_tipo_doc', sql.Char(6), padProfit(advDoc.co_tipo_doc, 6))
+                    .input('nro_doc', sql.Char(20), padProfit(advDoc.nro_doc, 20))
+                    .input('mont_cob', sql.Decimal(18, 2), 0.00)
+                    .input('co_sucu_in', sql.Char(6), padProfit(cobRecord.co_sucu_in || sucuCode, 6))
+                    .input('co_us_in', sql.Char(6), padProfit(cobRecord.co_us_in || auditUser, 6))
+                    .input('fe_us_in', sql.SmallDateTime, cobRecord.fe_us_in || tsDate)
+                    .input('co_sucu_mo', sql.Char(6), padProfit(sucuCode, 6))
+                    .input('co_us_mo', sql.Char(6), padProfit(auditUser, 6))
+                    .query(`
+                        INSERT INTO saCobroDocReng (
+                            reng_num, cob_num, co_tipo_doc, nro_doc, mont_cob,
+                            dppago_porc_desc, dppago_monto, monto_retencion_iva, monto_retencion,
+                            co_sucu_in, co_us_in, fe_us_in, co_sucu_mo, co_us_mo, fe_us_mo,
+                            trasnfe, revisado, rowguid
+                        ) VALUES (
+                            @reng_num, @cob_num, @co_tipo_doc, @nro_doc, @mont_cob,
+                            0, 0, 0, 0,
+                            @co_sucu_in, @co_us_in, @fe_us_in, @co_sucu_mo, @co_us_mo, GETDATE(),
+                            NULL, NULL, NEWID()
+                        )
+                    `);
+            }
+
             // 2.3 Procesar Retención de Timbre Fiscal 1x1000 (AJNM) para Entes Gubernamentales (PUT)
-            if (data.timbre_fiscal && (data.timbre_fiscal.aplicar || Number(data.timbre_fiscal.monto_bs) > 0.01)) {
+            if (!isAdvanceUpdate && data.timbre_fiscal && (data.timbre_fiscal.aplicar || Number(data.timbre_fiscal.monto_bs) > 0.01)) {
                 const timbreMontoBs = Math.round((Number(data.timbre_fiscal.monto_bs) || 0) * 100) / 100;
                 if (timbreMontoBs > 0.01) {
                     const corrAj = await getProximoConsecutivo({
@@ -2755,7 +2878,7 @@ router.put('/:cob_num', async (req, res) => {
                         .input('co_tipo_doc', sql.Char(6), padProfit('AJNM', 6))
                         .input('nro_doc', sql.Char(20), padProfit(ajDocNum, 20))
                         .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
-                        .input('co_ven', sql.Char(6), padProfit(effectiveCoVen || '01', 6))
+                        .input('co_ven', sql.Char(6), padProfit(data.co_ven || defVen || '01', 6))
                         .input('co_mone', sql.Char(6), padProfit(data.co_mone || 'USD', 6))
                         .input('tasa', sql.Decimal(21, 8), data.tasa || 1.00)
                         .input('observa', sql.VarChar(120), ajObserva)
@@ -3419,7 +3542,7 @@ router.put('/:cob_num', async (req, res) => {
                         const rMovC = new sql.Request(transaction);
                         rMovC.input('sMov_Num', sql.Char(20), padProfit(movNumC, 20));
                         rMovC.input('sdFecha', sql.SmallDateTime, tsDate);
-                        rMovC.input('sDescrip', sql.VarChar(60), (`INGR. COBRO ${cob_num} - ${data.co_cli}`).substring(0, 60));
+                        rMovC.input('sDescrip', sql.VarChar(60), (`${isAdvanceUpdate ? 'ANTICIPO' : 'INGR. COBRO'} ${cob_num} - ${data.co_cli}`).substring(0, 60));
                         rMovC.input('sCod_Caja', sql.Char(6), padProfit(tp.cod_caja, 6));
                         rMovC.input('deTasa', sql.Decimal(21, 8), isUSDcaja ? rate : 1);
                         rMovC.input('sTipo_Mov', sql.Char(2), 'I');
@@ -3482,7 +3605,7 @@ router.put('/:cob_num', async (req, res) => {
 
                         const rMovB = new sql.Request(transaction);
                         rMovB.input('sMov_Num', sql.Char(20), padProfit(movNumB, 20));
-                        rMovB.input('sDescrip', sql.VarChar(160), (`INGR. COBRO ${cob_num} - ${data.co_cli}`).substring(0, 160));
+                        rMovB.input('sDescrip', sql.VarChar(160), (`${isAdvanceUpdate ? 'ANTICIPO' : 'INGR. COBRO'} ${cob_num} - ${data.co_cli}`).substring(0, 160));
                         rMovB.input('sCod_Cta', sql.Char(6), padProfit(tp.cod_cta, 6));
                         rMovB.input('sdFecha', sql.SmallDateTime, tpFechaChe);
                         rMovB.input('deTasa', sql.Decimal(21, 8), isUSDcuenta ? rate : 1);
@@ -3663,8 +3786,17 @@ router.put('/:cob_num', async (req, res) => {
                 }
             }
 
+            for (const cta of touchedBankAccounts) {
+                await syncSaldoBanco(transaction, cta);
+            }
+
             await transaction.commit();
-            return { success: true, doc_num: cob_num };
+            return {
+                success: true,
+                doc_num: cob_num,
+                ...(movsBanco.length > 0 ? { mov_ban: movsBanco[0].mov_num } : {}),
+                ...(movsCaja.length > 0 ? { mov_caja: movsCaja[0].mov_num } : {})
+            };
 
         } catch (err) {
             if (transaction._aborted === false) await transaction.rollback();
