@@ -14,72 +14,108 @@ const { getProximoConsecutivo } = require('../helpers/consecutivos');
 // --- LISTAR DEVOLUCIONES ---
 router.get('/', async (req, res) => {
     try {
-        const page  = parseInt(req.query.page)  || 1;
-        const limit = parseInt(req.query.limit) || 12;
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.max(1, parseInt(req.query.limit, 10) || 12);
+        const offset = (page - 1) * limit;
         const { sede, doc_num, co_cli, co_ven, co_us_in, fec_d, fec_h, search, anulado } = req.query;
-        
+
         const servers = getServers();
         const targets = sede ? servers.filter(s => s.id === sede) : servers;
+        const isSingleTarget = targets.length === 1;
 
-        const allData = await Promise.all(targets.map(async (srv) => {
+        const bindCommonFilters = (request) => {
+            const whereClauses = ['1=1'];
+            if (anulado !== undefined) {
+                request.input('anulado_filter', sql.Bit, anulado === 'true' || anulado === '1' ? 1 : 0);
+                whereClauses.push('d.anulado = @anulado_filter');
+            }
+            if (doc_num) {
+                request.input('doc_num', sql.VarChar, `%${doc_num}%`);
+                whereClauses.push("(d.doc_num LIKE @doc_num OR d.nro_doc LIKE @doc_num OR EXISTS (SELECT 1 FROM saDocumentoVenta nc WHERE nc.co_tipo_doc = 'N/CR' AND nc.doc_orig = 'DEVO' AND nc.nro_orig = d.doc_num AND nc.nro_doc LIKE @doc_num))");
+            }
+            if (co_cli) {
+                request.input('co_cli_search', sql.VarChar, `%${co_cli}%`);
+                whereClauses.push('(d.co_cli LIKE @co_cli_search OR cl.cli_des LIKE @co_cli_search OR cl.rif LIKE @co_cli_search)');
+            }
+            if (search) {
+                request.input('search_all', sql.VarChar, `%${search}%`);
+                whereClauses.push("(d.doc_num LIKE @search_all OR d.nro_doc LIKE @search_all OR d.co_cli LIKE @search_all OR cl.cli_des LIKE @search_all OR cl.rif LIKE @search_all OR d.descrip LIKE @search_all OR EXISTS (SELECT 1 FROM saDocumentoVenta nc WHERE nc.co_tipo_doc = 'N/CR' AND nc.doc_orig = 'DEVO' AND nc.nro_orig = d.doc_num AND nc.nro_doc LIKE @search_all))");
+            }
+            if (co_ven) {
+                request.input('co_ven_filter', sql.VarChar, co_ven.trim().toUpperCase());
+                whereClauses.push('LTRIM(RTRIM(d.co_ven)) = @co_ven_filter');
+            }
+            if (co_us_in) {
+                request.input('co_us_in_filter', sql.VarChar, co_us_in.trim().toUpperCase());
+                whereClauses.push('LTRIM(RTRIM(d.co_us_in)) = @co_us_in_filter');
+            }
+            if (fec_d) {
+                request.input('fec_d', sql.SmallDateTime, fec_d);
+                whereClauses.push('d.fec_emis >= @fec_d');
+            }
+            if (fec_h) {
+                request.input('fec_h', sql.SmallDateTime, fec_h);
+                whereClauses.push('d.fec_emis < DATEADD(day, 1, @fec_h)');
+            }
+            return whereClauses.join(' AND ');
+        };
+
+        const needsClientJoinInCount = Boolean(co_cli || search);
+
+        const perTarget = await Promise.all(targets.map(async (srv) => {
             try {
                 const pool = await getPool(srv.id, req.sqlAuth);
-                const request = pool.request();
-                let whereClauses = ["1=1"];
 
-                if (anulado !== undefined) {
-                    request.input('anulado_filter', sql.Bit, anulado === 'true' || anulado === '1' ? 1 : 0);
-                    whereClauses.push("d.anulado = @anulado_filter");
-                }
-                if (doc_num) {
-                    request.input('doc_num', sql.VarChar, `%${doc_num}%`);
-                    whereClauses.push("(d.doc_num LIKE @doc_num OR d.nro_doc LIKE @doc_num OR EXISTS (SELECT 1 FROM saDocumentoVenta nc WHERE nc.co_tipo_doc = 'N/CR' AND nc.doc_orig = 'DEVO' AND LTRIM(RTRIM(nc.nro_orig)) = LTRIM(RTRIM(d.doc_num)) AND nc.nro_doc LIKE @doc_num))");
-                }
-                if (co_cli) {
-                    request.input('co_cli_search', sql.VarChar, `%${co_cli}%`);
-                    whereClauses.push("(d.co_cli LIKE @co_cli_search OR cl.cli_des LIKE @co_cli_search OR cl.rif LIKE @co_cli_search)");
-                }
-                if (search) {
-                    request.input('search_all', sql.VarChar, `%${search}%`);
-                    whereClauses.push("(d.doc_num LIKE @search_all OR d.nro_doc LIKE @search_all OR d.co_cli LIKE @search_all OR cl.cli_des LIKE @search_all OR cl.rif LIKE @search_all OR d.descrip LIKE @search_all OR EXISTS (SELECT 1 FROM saDocumentoVenta nc WHERE nc.co_tipo_doc = 'N/CR' AND nc.doc_orig = 'DEVO' AND LTRIM(RTRIM(nc.nro_orig)) = LTRIM(RTRIM(d.doc_num)) AND nc.nro_doc LIKE @search_all))");
-                }
-                if (co_ven) {
-                    request.input('co_ven_filter', sql.VarChar, co_ven.trim().toUpperCase());
-                    whereClauses.push("LTRIM(RTRIM(d.co_ven)) = @co_ven_filter");
-                }
-                if (co_us_in) {
-                    request.input('co_us_in_filter', sql.VarChar, co_us_in.trim().toUpperCase());
-                    whereClauses.push("LTRIM(RTRIM(d.co_us_in)) = @co_us_in_filter");
-                }
-                if (fec_d) {
-                    request.input('fec_d', sql.SmallDateTime, fec_d);
-                    whereClauses.push("d.fec_emis >= @fec_d");
-                }
-                if (fec_h) {
-                    request.input('fec_h', sql.SmallDateTime, fec_h);
-                    whereClauses.push("d.fec_emis < DATEADD(day, 1, @fec_h)");
+                let totalItemsForSede = 0;
+                if (isSingleTarget) {
+                    const countReq = pool.request();
+                    const countWhereSQL = bindCommonFilters(countReq);
+                    const countRes = await countReq.query(`
+                        SELECT COUNT(*) AS total
+                        FROM saDevolucionCliente d
+                        ${needsClientJoinInCount ? 'LEFT JOIN saCliente cl ON d.co_cli = cl.co_cli' : ''}
+                        WHERE ${countWhereSQL}
+                    `);
+                    totalItemsForSede = Number(countRes.recordset[0]?.total || 0);
+                    if (totalItemsForSede === 0) {
+                        return { total: 0, rows: [] };
+                    }
                 }
 
-                const whereSQL = whereClauses.join(" AND ");
-                
-                const result = await request.query(`
+                const dataReq = pool.request();
+                const whereSQL = bindCommonFilters(dataReq);
+                if (isSingleTarget) {
+                    dataReq.input('offset', sql.Int, offset);
+                    dataReq.input('limit', sql.Int, limit);
+                }
+
+                const paginationClause = isSingleTarget
+                    ? 'ORDER BY d.fec_emis DESC, d.doc_num DESC OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY'
+                    : 'ORDER BY d.fec_emis DESC, d.doc_num DESC';
+                const topClause = isSingleTarget ? '' : `TOP (${page * limit})`;
+
+                const result = await dataReq.query(`
+                    ;WITH Paged AS (
+                        SELECT ${topClause}
+                               d.doc_num, d.descrip, d.co_cli, cl.cli_des, cl.rif,
+                               d.fec_emis, d.fec_venc, d.fec_reg, d.fe_us_in, d.fe_us_mo, d.anulado,
+                               d.co_mone, d.tasa, d.total_neto, d.total_bruto, d.monto_imp, d.otros1,
+                               d.co_tipo_doc, d.nro_doc, d.n_control,
+                               d.campo1, d.campo2, d.campo3, d.campo4, d.campo5, d.campo6, d.dir_ent,
+                               d.co_ven, v.ven_des, d.co_us_in, d.co_sucu_in
+                        FROM saDevolucionCliente d
+                        LEFT JOIN saCliente cl ON d.co_cli = cl.co_cli
+                        LEFT JOIN saVendedor v ON d.co_ven = v.co_ven
+                        WHERE ${whereSQL}
+                        ${paginationClause}
+                    )
                     SELECT RTRIM(d.doc_num) AS doc_num, RTRIM(d.descrip) AS descrip,
-                           RTRIM(d.co_cli)  AS co_cli,  RTRIM(cl.cli_des) AS cli_des, RTRIM(cl.rif) AS rif,
+                           RTRIM(d.co_cli) AS co_cli, RTRIM(d.cli_des) AS cli_des, RTRIM(d.rif) AS rif,
                            d.fec_emis, d.fec_venc, d.fec_reg, d.fe_us_in AS fec_us_in, d.fe_us_mo AS fec_us_mo, d.anulado,
                            RTRIM(d.co_mone) AS co_mone, d.tasa, d.total_neto, d.total_bruto, d.monto_imp,
                            ISNULL(d.otros1, 0) AS otros1,
                            RTRIM(d.co_tipo_doc) AS co_tipo_doc,
-                           COALESCE(
-                               NULLIF(RTRIM(d.nro_doc), ''),
-                               (
-                                   SELECT TOP 1 RTRIM(nc.nro_doc)
-                                   FROM saDocumentoVenta nc
-                                   WHERE nc.co_tipo_doc = 'N/CR'
-                                     AND nc.doc_orig = 'DEVO'
-                                     AND LTRIM(RTRIM(nc.nro_orig)) = LTRIM(RTRIM(d.doc_num))
-                                   ORDER BY nc.fec_emis DESC
-                               )
-                           ) AS nro_doc,
+                           COALESCE(NULLIF(RTRIM(d.nro_doc), ''), ncr.ncr_nro_doc) AS nro_doc,
                            RTRIM(d.n_control) AS n_control,
                            RTRIM(ISNULL(NULLIF(d.campo1, ''), ISNULL(ncr.campo1, ''))) AS campo1,
                            RTRIM(ISNULL(NULLIF(d.campo2, ''), ISNULL(ncr.campo2, ''))) AS hka_control,
@@ -90,58 +126,64 @@ router.get('/', async (req, res) => {
                                WHEN LEFT(LTRIM(RTRIM(ISNULL(ncr.campo4, ''))), 4) = 'http' THEN RTRIM(ISNULL(ncr.campo4, '')) + RTRIM(ISNULL(ncr.campo5, '')) + RTRIM(ISNULL(ncr.campo6, ''))
                                ELSE ''
                            END AS hka_url,
-                           (
-                               SELECT TOP 1 RTRIM(r_orig.num_doc)
-                               FROM saDevolucionClienteReng r_orig
-                               WHERE LTRIM(RTRIM(r_orig.doc_num)) = LTRIM(RTRIM(d.doc_num))
-                                 AND r_orig.num_doc IS NOT NULL AND LTRIM(RTRIM(r_orig.num_doc)) <> ''
-                           ) AS num_doc_orig,
-                           (
-                               SELECT TOP 1 RTRIM(ISNULL(r_orig.tipo_doc, 'FACT'))
-                               FROM saDevolucionClienteReng r_orig
-                               WHERE LTRIM(RTRIM(r_orig.doc_num)) = LTRIM(RTRIM(d.doc_num))
-                                 AND r_orig.num_doc IS NOT NULL AND LTRIM(RTRIM(r_orig.num_doc)) <> ''
-                           ) AS tipo_doc_orig,
-                           (
-                               SELECT TOP 1 ISNULL(f.monto_imp, 0)
-                               FROM saDevolucionClienteReng r_orig
-                               LEFT JOIN saFacturaVenta f ON LTRIM(RTRIM(r_orig.num_doc)) = LTRIM(RTRIM(f.doc_num))
-                               WHERE LTRIM(RTRIM(r_orig.doc_num)) = LTRIM(RTRIM(d.doc_num))
-                                 AND r_orig.num_doc IS NOT NULL AND LTRIM(RTRIM(r_orig.num_doc)) <> ''
-                           ) AS monto_imp_orig,
-                           (
-                               SELECT TOP 1 RTRIM(ISNULL(f.co_sucu_in, ''))
-                               FROM saDevolucionClienteReng r_orig
-                               LEFT JOIN saFacturaVenta f ON LTRIM(RTRIM(r_orig.num_doc)) = LTRIM(RTRIM(f.doc_num))
-                               WHERE LTRIM(RTRIM(r_orig.doc_num)) = LTRIM(RTRIM(d.doc_num))
-                                 AND r_orig.num_doc IS NOT NULL AND LTRIM(RTRIM(r_orig.num_doc)) <> ''
-                           ) AS co_sucu_in_orig,
-                           RTRIM(d.co_ven) AS co_ven, RTRIM(v.ven_des) AS ven_des, RTRIM(d.co_us_in) AS co_us_in, RTRIM(d.co_sucu_in) AS co_sucu_in
-                    FROM saDevolucionCliente d
-                    LEFT JOIN saCliente cl ON d.co_cli = cl.co_cli
-                    LEFT JOIN saVendedor v ON d.co_ven = v.co_ven
+                           orig.num_doc_orig,
+                           orig.tipo_doc_orig,
+                           ISNULL(orig.monto_imp_orig, 0) AS monto_imp_orig,
+                           ISNULL(orig.co_sucu_in_orig, '') AS co_sucu_in_orig,
+                           RTRIM(d.co_ven) AS co_ven, RTRIM(d.ven_des) AS ven_des, RTRIM(d.co_us_in) AS co_us_in, RTRIM(d.co_sucu_in) AS co_sucu_in
+                    FROM Paged d
                     OUTER APPLY (
-                        SELECT TOP 1 nc.campo1, nc.campo2, nc.campo3, nc.campo4, nc.campo5, nc.campo6
+                        SELECT TOP 1
+                               RTRIM(nc.nro_doc) AS ncr_nro_doc,
+                               nc.campo1, nc.campo2, nc.campo3, nc.campo4, nc.campo5, nc.campo6
                         FROM saDocumentoVenta nc
-                        WHERE LTRIM(RTRIM(nc.co_tipo_doc)) = 'N/CR'
+                        WHERE nc.co_tipo_doc = 'N/CR'
                           AND (
-                              (LTRIM(RTRIM(nc.doc_orig)) = 'DEVO' AND LTRIM(RTRIM(nc.nro_orig)) = LTRIM(RTRIM(d.doc_num)))
-                              OR (NULLIF(RTRIM(d.nro_doc), '') IS NOT NULL AND LTRIM(RTRIM(nc.nro_doc)) = LTRIM(RTRIM(d.nro_doc)))
+                              (nc.doc_orig = 'DEVO' AND nc.nro_orig = d.doc_num)
+                              OR (NULLIF(RTRIM(d.nro_doc), '') IS NOT NULL AND nc.nro_doc = d.nro_doc)
                           )
                         ORDER BY nc.fec_emis DESC
                     ) ncr
-                    WHERE ${whereSQL}
+                    OUTER APPLY (
+                        SELECT TOP 1
+                               RTRIM(r_orig.num_doc) AS num_doc_orig,
+                               RTRIM(ISNULL(r_orig.tipo_doc, 'FACT')) AS tipo_doc_orig,
+                               ISNULL(f.monto_imp, 0) AS monto_imp_orig,
+                               RTRIM(ISNULL(f.co_sucu_in, '')) AS co_sucu_in_orig
+                        FROM saDevolucionClienteReng r_orig
+                        LEFT JOIN saFacturaVenta f ON f.doc_num = r_orig.num_doc
+                        WHERE r_orig.doc_num = d.doc_num
+                          AND r_orig.num_doc IS NOT NULL
+                          AND LTRIM(RTRIM(r_orig.num_doc)) <> ''
+                        ORDER BY r_orig.reng_num
+                    ) orig
                     ORDER BY d.fec_emis DESC, d.doc_num DESC
                 `);
 
-                return result.recordset.map(c => ({ ...c, sede_id: srv.id, sede_nombre: srv.name }));
-            } catch (e) { 
+                return {
+                    total: totalItemsForSede,
+                    rows: result.recordset.map(c => ({ ...c, sede_id: srv.id, sede_nombre: srv.name }))
+                };
+            } catch (e) {
                 console.error(`[DEVOLUCIONES] Error en sede ${srv.id}:`, e.message);
-                return []; 
+                return { total: 0, rows: [] };
             }
         }));
 
-        const combined = [].concat(...allData);
+        if (isSingleTarget) {
+            const single = perTarget[0] || { total: 0, rows: [] };
+            return res.status(200).json({
+                success: true,
+                page,
+                limit,
+                total_items: single.total,
+                total_pages: Math.ceil(single.total / limit),
+                count: single.rows.length,
+                data: single.rows
+            });
+        }
+
+        const combined = [].concat(...perTarget.map(t => t.rows));
         combined.sort((a, b) => new Date(b.fec_emis) - new Date(a.fec_emis));
         return paginatedResponse(res, combined, page, limit);
     } catch (error) {

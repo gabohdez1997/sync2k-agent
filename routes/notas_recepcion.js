@@ -417,6 +417,7 @@ router.get('/:doc_num', async (req, res) => {
                             c.total_neto,
                             c.saldo,
                             RTRIM(c.comentario) AS comentario,
+                            RTRIM(ISNULL(c.campo6, '')) + RTRIM(ISNULL(c.campo7, '')) AS nro_fact_full,
                             RTRIM(c.campo8) AS campo8,
                             RTRIM(c.co_us_in) AS co_us_in,
                             RTRIM(c.co_us_mo) AS co_us_mo,
@@ -792,7 +793,9 @@ router.post('/', async (req, res) => {
                     : String(data.doc_num_oc || '').trim();
 
                 const finalDescrip = String(data.descrip || data.observaciones || (ocList ? `RECEPCION OC ${ocList}` : 'RECEPCION')).trim().substring(0, 60);
-                const finalComentario = String(data.comentario || (ocList ? `Recepción de OC: ${ocList}` : 'Recepción de Mercancía')).trim().substring(0, 500);
+                const finalComentario = String(data.comentario || data.observaciones || data.descrip || (ocList ? `Recepción de OC: ${ocList}` : 'Recepción de Mercancía')).trim().substring(0, 1000);
+                const nroFactCampo6 = nroFactVal.length > 20 ? nroFactVal.substring(0, 60) : (data.campo6 || null);
+                const nroFactCampo7 = nroFactVal.length > 60 ? nroFactVal.substring(60, 120) : (data.campo7 || null);
 
                 // 5. Insertar o Actualizar Cabecera de Nota de Recepción
                 if (isUpdate) {
@@ -835,8 +838,8 @@ router.post('/', async (req, res) => {
                     rH.input('sCampo3',           sql.VarChar(60),      data.campo3 || null);
                     rH.input('sCampo4',           sql.VarChar(60),      data.campo4 || null);
                     rH.input('sCampo5',           sql.VarChar(60),      data.campo5 || null);
-                    rH.input('sCampo6',           sql.VarChar(60),      data.campo6 || null);
-                    rH.input('sCampo7',           sql.VarChar(60),      data.campo7 || null);
+                    rH.input('sCampo6',           sql.VarChar(60),      nroFactCampo6);
+                    rH.input('sCampo7',           sql.VarChar(60),      nroFactCampo7);
                     rH.input('sCampo8',           sql.VarChar(60),      'Editado vía API');
                     rH.input('sCo_Us_Mo',         sql.Char(6),          padProfit(auditUser, 6));
                     rH.input('sCo_Sucu_Mo',       sql.Char(6),          padProfit(sucuCode, 6));
@@ -888,8 +891,8 @@ router.post('/', async (req, res) => {
                     rH.input('sCampo3',           sql.VarChar(60),      data.campo3 || null);
                     rH.input('sCampo4',           sql.VarChar(60),      data.campo4 || null);
                     rH.input('sCampo5',           sql.VarChar(60),      data.campo5 || null);
-                    rH.input('sCampo6',           sql.VarChar(60),      data.campo6 || null);
-                    rH.input('sCampo7',           sql.VarChar(60),      data.campo7 || null);
+                    rH.input('sCampo6',           sql.VarChar(60),      nroFactCampo6);
+                    rH.input('sCampo7',           sql.VarChar(60),      nroFactCampo7);
                     rH.input('sCampo8',           sql.VarChar(60),      'Creado vía API');
                     rH.input('sRevisado',         sql.Char(1),          null);
                     rH.input('sTrasnfe',          sql.Char(1),          null);
