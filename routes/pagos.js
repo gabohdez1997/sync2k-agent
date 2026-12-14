@@ -7,6 +7,22 @@ const { getProximoConsecutivoRetencion, revertirConsecutivoRetencionIfLast } = r
 const { syncSaldoBanco, generateUniqueMovNum, insertMovimientoBancoSP, isCurrencyUSD, round2 } = require('../helpers/bancoSaldo');
 
 /**
+ * Resuelve la etiqueta de retención de Timbre Fiscal (ej. 1X1000, 5X1000, 1X5000 o %).
+ */
+function resolveTimbreTag(timbreData) {
+    const rawTag = String(timbreData?.etiqueta || '').trim();
+    if (rawTag) {
+        return rawTag.toUpperCase().slice(0, 15);
+    }
+    const factor = Number(timbreData?.alicuota ?? timbreData?.porc ?? (timbreData?.porcentaje != null ? Number(timbreData.porcentaje) / 100 : 0.001));
+    if (!Number.isFinite(factor) || factor <= 0) return '1X1000';
+    if (Math.abs(factor - 0.001) < 1e-6) return '1X1000';
+    if (Math.abs(factor - 0.005) < 1e-6) return '5X1000';
+    if (Math.abs(factor - 0.0002) < 1e-6) return '1X5000';
+    return `${+(factor * 100).toFixed(4)}%`;
+}
+
+/**
  * Devuelve YYYY-MM-DD en hora local para evitar desfases con fechas UTC (toISOString).
  */
 function getLocalDateStr(d = new Date()) {
@@ -1754,8 +1770,9 @@ router.post('/', async (req, res) => {
             const parentLines = rawRenglones.filter(r => parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
             const childLines = rawRenglones.filter(r => !parentTypes.includes(r.co_tipo_doc.trim().toUpperCase()));
 
-            // 2.3 Procesar Retención de Timbre Fiscal 1x1000 (AJNA)
+            // 2.3 Procesar Retención de Timbre Fiscal (AJNA)
             let createdTimbreAjnaBs = 0;
+            const timbreTag = resolveTimbreTag(data.timbre_fiscal);
             if (!isDirectAdvance && data.timbre_fiscal && (data.timbre_fiscal.aplicar || Number(data.timbre_fiscal.monto_bs) > 0.01)) {
                 const timbreMontoBs = Math.round((Number(data.timbre_fiscal.monto_bs) || 0) * 100) / 100;
                 if (timbreMontoBs > 0.01) {
@@ -1768,7 +1785,7 @@ router.post('/', async (req, res) => {
                         col: 'nro_doc'
                     });
                     const ajDocNum = corrAj.docNum;
-                    const ajObserva = `RETENCION TIMBRE FISCAL 1X1000 PAGO N° ${cobNum}`.substring(0, 120);
+                    const ajObserva = `RETENCION TIMBRE FISCAL ${timbreTag} PAGO N° ${cobNum}`.substring(0, 120);
 
                     await transaction.request()
                         .input('co_tipo_doc', sql.Char(6), padProfit('AJNA', 6))
@@ -1817,7 +1834,7 @@ router.post('/', async (req, res) => {
                         parent_doc: parentLines[0]?.nro_doc
                     });
 
-                    console.log(`✨ [PAGOS] Retención Timbre Fiscal 1x1000 generada como AJNA ${ajDocNum} (${timbreMontoBs} Bs) para pago ${cobNum}`);
+                    console.log(`✨ [PAGOS] Retención Timbre Fiscal ${timbreTag} generada como AJNA ${ajDocNum} (${timbreMontoBs} Bs) para pago ${cobNum}`);
                 }
             }
 
@@ -2464,7 +2481,7 @@ router.post('/', async (req, res) => {
                             : (findCtaByRegex(/DIFERENCIAL|CAMBIAR/i) || findValidCta('I-001') || findCtaByRegex(/INGRESO.*FINANCIER/i) || findValidCta('G-024') || defCtaIE)
                     );
                     const ajObserva = isFromTimbre
-                        ? (`AJUSTE EXCEDENTE RET. 1X1000 PAGO N° ${cobNum} - ${data.co_prov}`).substring(0, 120)
+                        ? (`AJUSTE EXCEDENTE RET. ${timbreTag} PAGO N° ${cobNum} - ${data.co_prov}`).substring(0, 120)
                         : (`AJUSTE POR DIFERENCIAL CAMBIARIO PAGO N° ${cobNum} - ${data.co_prov}`).substring(0, 120);
                     console.log(`📌 Pago ${cobNum}: ${ajTipo} ${ajDocNum} -> cta ${ctaAjpa} (motivo: ${isFromTimbre ? 'timbre_1x1000' : 'diferencial_cambiario'})`);
 

@@ -6,6 +6,22 @@ const { getProximoConsecutivo } = require('../helpers/consecutivos');
 const { syncSaldoBanco } = require('../helpers/bancoSaldo');
 
 /**
+ * Resuelve la etiqueta de retención de Timbre Fiscal (ej. 1X1000, 5X1000, 1X5000 o %).
+ */
+function resolveTimbreTag(timbreData) {
+    const rawTag = String(timbreData?.etiqueta || '').trim();
+    if (rawTag) {
+        return rawTag.toUpperCase().slice(0, 15);
+    }
+    const factor = Number(timbreData?.porc ?? timbreData?.alicuota ?? (timbreData?.porcentaje != null ? Number(timbreData.porcentaje) / 100 : 0.001));
+    if (!Number.isFinite(factor) || factor <= 0) return '1X1000';
+    if (Math.abs(factor - 0.001) < 1e-6) return '1X1000';
+    if (Math.abs(factor - 0.005) < 1e-6) return '5X1000';
+    if (Math.abs(factor - 0.0002) < 1e-6) return '1X5000';
+    return `${+(factor * 100).toFixed(4)}%`;
+}
+
+/**
  * Obtiene el tipo de documento Profit ('IVAN' para débito, 'IVAP' para N/CR) y su próximo consecutivo.
  */
 async function resolveIvaRetentionDocInfo(transaction, { isNcLine, sucuCode }) {
@@ -1316,7 +1332,8 @@ router.post('/', async (req, res) => {
                         col: 'nro_doc'
                     });
                     const ajDocNum = corrAj.docNum;
-                    const ajObserva = `RETENCION TIMBRE FISCAL 1X1000 COBRO N° ${cobNum}`.substring(0, 120);
+                    const timbreTag = resolveTimbreTag(data.timbre_fiscal);
+                    const ajObserva = `RETENCION TIMBRE FISCAL ${timbreTag} COBRO N° ${cobNum}`.substring(0, 120);
 
                     await transaction.request()
                         .input('co_tipo_doc', sql.Char(6), padProfit('AJNM', 6))
@@ -1365,7 +1382,7 @@ router.post('/', async (req, res) => {
                         parent_doc: parentLines[0]?.nro_doc
                     });
 
-                    console.log(`✨ [COBROS] Retención Timbre Fiscal 1x1000 generada como AJNM ${ajDocNum} (${timbreMontoBs} Bs) para cobro ${cobNum}`);
+                    console.log(`✨ [COBROS] Retención Timbre Fiscal ${timbreTag} generada como AJNM ${ajDocNum} (${timbreMontoBs} Bs) para cobro ${cobNum}`);
                 }
             }
 
@@ -2905,7 +2922,8 @@ router.put('/:cob_num', async (req, res) => {
                         col: 'nro_doc'
                     });
                     const ajDocNum = corrAj.docNum;
-                    const ajObserva = `RETENCION TIMBRE FISCAL 1X1000 COBRO N° ${cob_num}`.substring(0, 120);
+                    const timbreTag = resolveTimbreTag(data.timbre_fiscal);
+                    const ajObserva = `RETENCION TIMBRE FISCAL ${timbreTag} COBRO N° ${cob_num}`.substring(0, 120);
 
                     await transaction.request()
                         .input('co_tipo_doc', sql.Char(6), padProfit('AJNM', 6))
@@ -2954,7 +2972,7 @@ router.put('/:cob_num', async (req, res) => {
                         parent_doc: parentLines[0]?.nro_doc
                     });
 
-                    console.log(`✨ [COBROS] Retención Timbre Fiscal 1x1000 generada como AJNM ${ajDocNum} (${timbreMontoBs} Bs) para cobro ${cob_num} (PUT)`);
+                    console.log(`✨ [COBROS] Retención Timbre Fiscal ${timbreTag} generada como AJNM ${ajDocNum} (${timbreMontoBs} Bs) para cobro ${cob_num} (PUT)`);
                 }
             }
 
