@@ -1638,7 +1638,7 @@ router.post('/', async (req, res) => {
 
                 // 3.1 Rebajar el saldo del documento en saDocumentoVenta usando el monto original ajustado
                 totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
-                const saldoZeroThreshold = (creditDocTypes.includes(docTypeUpper) && finalMontCob <= 0.005) ? 0.05 : 2.00;
+                const saldoZeroThreshold = creditDocTypes.includes(docTypeUpper) ? 0.05 : 2.00;
                 await transaction.request()
                     .input('co_tipo_doc', sql.Char(6), padProfit(line.co_tipo_doc, 6))
                     .input('nro_doc', sql.Char(20), padProfit(line.nro_doc, 20))
@@ -3220,7 +3220,7 @@ router.put('/:cob_num', async (req, res) => {
 
                 // Rebajar saldo en saDocumentoVenta
                 totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
-                const saldoZeroThreshold = (creditDocTypes.includes(docTypeUpper) && finalMontCob <= 0.005) ? 0.05 : 2.00;
+                const saldoZeroThreshold = creditDocTypes.includes(docTypeUpper) ? 0.05 : 2.00;
                 await transaction.request()
                     .input('co_tipo_doc', sql.Char(6), padProfit(line.co_tipo_doc, 6))
                     .input('nro_doc', sql.Char(20), padProfit(line.nro_doc, 20))
