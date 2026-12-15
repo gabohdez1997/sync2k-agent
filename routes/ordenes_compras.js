@@ -648,6 +648,153 @@ router.delete('/:doc_num', async (req, res) => {
     }
 });
 
+// --- ANULAR / PROCESAR TODAS LAS ÓRDENES DE COMPRA (SEGÚN FILTROS, TODAS LAS PÁGINAS) ---
+router.post('/anular-todos', async (req, res) => {
+    try {
+        const sede = req.query.sede || req.body?.sede || null;
+        const { doc_num, co_prov, co_us_in, search, fec_d, fec_h, status } = req.body || {};
+
+        const outcome = await executeWrite(sede, req.sqlAuth, async (pool) => {
+            const request = pool.request();
+            const whereClauses = ["c.anulado = 0"];
+
+            if (doc_num) {
+                request.input('doc_num', sql.VarChar, `%${doc_num}%`);
+                whereClauses.push("c.doc_num LIKE @doc_num");
+            }
+            if (co_prov) {
+                request.input('co_prov_search', sql.VarChar, `%${co_prov}%`);
+                whereClauses.push("(c.co_prov LIKE @co_prov_search OR p.prov_des LIKE @co_prov_search OR c.doc_num LIKE @co_prov_search OR p.rif LIKE @co_prov_search)");
+            }
+            if (co_us_in) {
+                request.input('co_us_in_filter', sql.VarChar, String(co_us_in).trim().toUpperCase());
+                whereClauses.push("LTRIM(RTRIM(c.co_us_in)) = @co_us_in_filter");
+            }
+            if (search) {
+                request.input('search_all', sql.VarChar, `%${search}%`);
+                whereClauses.push("(c.doc_num LIKE @search_all OR c.co_prov LIKE @search_all OR p.prov_des LIKE @search_all OR p.rif LIKE @search_all OR c.descrip LIKE @search_all)");
+            }
+            if (fec_d) {
+                request.input('fec_d', sql.SmallDateTime, fec_d);
+                whereClauses.push("c.fec_emis >= @fec_d");
+            }
+            if (fec_h) {
+                request.input('fec_h', sql.SmallDateTime, fec_h);
+                whereClauses.push("c.fec_emis < DATEADD(day, 1, @fec_h)");
+            }
+
+            const whereSQL = whereClauses.join(" AND ");
+            const resDocs = await request.query(`
+                SELECT
+                    RTRIM(c.doc_num) AS doc_num,
+                    RTRIM(c.status) AS header_status,
+                    CASE
+                        WHEN NOT EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num) THEN '0'
+                        WHEN ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) <= 0 THEN '2'
+                        WHEN RTRIM(c.status) = '1' OR ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) < ISNULL((SELECT SUM(r.total_art) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) THEN '1'
+                        ELSE '0'
+                    END AS effective_status
+                FROM saOrdenCompra c
+                LEFT JOIN saProveedor p ON c.co_prov = p.co_prov
+                WHERE ${whereSQL}
+            `);
+
+            let allowedStatuses = ['0', '1'];
+            if (status) {
+                const requestedStatuses = String(status)
+                    .split(',')
+                    .map(s => s.trim())
+                    .filter(Boolean);
+                allowedStatuses = allowedStatuses.filter(s => requestedStatuses.includes(s));
+            }
+
+            const rows = resDocs.recordset || [];
+            const toVoid = allowedStatuses.includes('0')
+                ? rows.filter(r => String(r.effective_status || '').trim() === '0' && String(r.header_status || '').trim() !== '2')
+                : [];
+            const toProcess = allowedStatuses.includes('1')
+                ? rows.filter(r => String(r.effective_status || '').trim() === '1' && String(r.header_status || '').trim() !== '2')
+                : [];
+
+            if (toVoid.length === 0 && toProcess.length === 0) {
+                return {
+                    success: true,
+                    total: 0,
+                    anulados: 0,
+                    procesados: 0,
+                    voided_docs: [],
+                    processed_docs: [],
+                    message: 'No hay órdenes de compra sin procesar o parcialmente procesadas que coincidan con los filtros aplicados.'
+                };
+            }
+
+            const transaction = new sql.Transaction(pool);
+            await transaction.begin();
+
+            try {
+                const auditUser = (req.profitUser || 'API').substring(0, 6).toUpperCase();
+
+                for (const row of toVoid) {
+                    await new sql.Request(transaction)
+                        .input('doc_num', sql.Char(20), padProfit(row.doc_num, 20))
+                        .input('auditUser', sql.Char(6), padProfit(auditUser, 6))
+                        .query(`
+                            UPDATE saOrdenCompra
+                            SET anulado = 1,
+                                fe_us_mo = GETDATE(),
+                                co_us_mo = @auditUser
+                            WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num)) AND anulado = 0
+                        `);
+                }
+
+                for (const row of toProcess) {
+                    const docPadded = padProfit(row.doc_num, 20);
+                    const userPadded = padProfit(auditUser, 6);
+
+                    await new sql.Request(transaction)
+                        .input('doc_num', sql.Char(20), docPadded)
+                        .input('auditUser', sql.Char(6), userPadded)
+                        .query(`
+                            UPDATE saOrdenCompra
+                            SET status = '2',
+                                fe_us_mo = GETDATE(),
+                                co_us_mo = @auditUser
+                            WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num)) AND anulado = 0
+                        `);
+
+                    await new sql.Request(transaction)
+                        .input('doc_num', sql.Char(20), docPadded)
+                        .input('auditUser', sql.Char(6), userPadded)
+                        .query(`
+                            UPDATE saOrdenCompraReng
+                            SET pendiente = 0,
+                                fe_us_mo = GETDATE(),
+                                co_us_mo = @auditUser
+                            WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num)) AND pendiente > 0
+                        `);
+                }
+
+                await transaction.commit();
+                return {
+                    success: true,
+                    total: toVoid.length + toProcess.length,
+                    anulados: toVoid.length,
+                    procesados: toProcess.length,
+                    voided_docs: toVoid.map(r => r.doc_num),
+                    processed_docs: toProcess.map(r => r.doc_num)
+                };
+            } catch (err) {
+                if (transaction._aborted === false) await transaction.rollback();
+                throw err;
+            }
+        });
+
+        return writeResponse(res, outcome);
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Error en anulación masiva de órdenes de compra.', error: error.message });
+    }
+});
+
 // --- ANULAR ORDEN DE COMPRA ---
 router.post('/:doc_num/anular', async (req, res) => {
     try {
@@ -701,6 +848,82 @@ router.post('/:doc_num/anular', async (req, res) => {
         return writeResponse(res, outcome);
     } catch (error) {
         res.status(500).json({ success: false, message: 'Error al anular orden de compra.', error: error.message });
+    }
+});
+
+// --- PROCESAR / LIBERAR ORDEN DE COMPRA PARCIALMENTE PROCESADA ---
+router.post('/:doc_num/procesar', async (req, res) => {
+    try {
+        const { doc_num } = req.params;
+        const { sede } = req.query;
+
+        const outcome = await executeWrite(sede || null, req.sqlAuth, async (pool) => {
+            const resH = await pool.request().input('doc_num', sql.VarChar, doc_num).query(`
+                SELECT
+                    validador,
+                    rowguid,
+                    RTRIM(status) AS status,
+                    anulado,
+                    CASE
+                        WHEN NOT EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = saOrdenCompra.doc_num) THEN '0'
+                        WHEN ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = saOrdenCompra.doc_num), 0) <= 0 THEN '2'
+                        WHEN RTRIM(status) = '1' OR ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = saOrdenCompra.doc_num), 0) < ISNULL((SELECT SUM(r.total_art) FROM saOrdenCompraReng r WHERE r.doc_num = saOrdenCompra.doc_num), 0) THEN '1'
+                        ELSE '0'
+                    END AS effective_status
+                FROM saOrdenCompra
+                WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num))
+            `);
+            if (!resH.recordset.length) throw new Error('Orden de compra no existe.');
+
+            const { anulado, effective_status } = resH.recordset[0];
+            if (anulado) {
+                throw new Error(`La orden de compra ${doc_num} está anulada y no se puede procesar.`);
+            }
+            if (String(effective_status || '').trim() !== '1') {
+                throw new Error(`Solo se pueden liberar/procesar órdenes de compra parcialmente procesadas (status=1). Estado actual: ${effective_status}.`);
+            }
+
+            const transaction = new sql.Transaction(pool);
+            await transaction.begin();
+
+            try {
+                const auditUser = (req.profitUser || 'API').substring(0, 6).toUpperCase();
+                const docPadded = padProfit(doc_num, 20);
+                const userPadded = padProfit(auditUser, 6);
+
+                await new sql.Request(transaction)
+                    .input('doc_num', sql.Char(20), docPadded)
+                    .input('auditUser', sql.Char(6), userPadded)
+                    .query(`
+                        UPDATE saOrdenCompra
+                        SET status = '2',
+                            fe_us_mo = GETDATE(),
+                            co_us_mo = @auditUser
+                        WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num)) AND anulado = 0
+                    `);
+
+                await new sql.Request(transaction)
+                    .input('doc_num', sql.Char(20), docPadded)
+                    .input('auditUser', sql.Char(6), userPadded)
+                    .query(`
+                        UPDATE saOrdenCompraReng
+                        SET pendiente = 0,
+                            fe_us_mo = GETDATE(),
+                            co_us_mo = @auditUser
+                        WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num)) AND pendiente > 0
+                    `);
+
+                await transaction.commit();
+                return { success: true, doc_num };
+            } catch (err) {
+                if (transaction._aborted === false) await transaction.rollback();
+                throw err;
+            }
+        });
+
+        return writeResponse(res, outcome);
+    } catch (error) {
+        res.status(500).json({ success: false, message: 'Error al procesar orden de compra parcialmente procesada.', error: error.message });
     }
 });
 
