@@ -1896,14 +1896,14 @@ router.post('/', async (req, res) => {
             r.input('sI_Art_Des', sql.VarChar(120), null);
             r.input('sDis_Cen', sql.VarChar(sql.MAX), null);
             r.input('sReten_Iva_Tercero', sql.Char(16), null);
-            r.input('sCampo1', sql.VarChar(60), null);
-            r.input('sCampo2', sql.VarChar(60), null);
-            r.input('sCampo3', sql.VarChar(60), null);
-            r.input('sCampo4', sql.VarChar(60), null);
-            r.input('sCampo5', sql.VarChar(60), null);
-            r.input('sCampo6', sql.VarChar(60), null);
-            r.input('sCampo7', sql.VarChar(60), null);
-            r.input('sCampo8', sql.VarChar(60), null);
+            r.input('sCampo1', sql.VarChar(60), data.campo1 ?? null);
+            r.input('sCampo2', sql.VarChar(60), data.campo2 ?? null);
+            r.input('sCampo3', sql.VarChar(60), data.campo3 ?? null);
+            r.input('sCampo4', sql.VarChar(60), data.campo4 ?? null);
+            r.input('sCampo5', sql.VarChar(60), data.campo5 ?? null);
+            r.input('sCampo6', sql.VarChar(60), data.campo6 ?? null);
+            r.input('sCampo7', sql.VarChar(60), data.campo7 ?? null);
+            r.input('sCampo8', sql.VarChar(60), data.campo8 ?? null);
             r.input('sCo_Us_In', sql.Char(6), '999');
             r.input('sCo_Sucu_In', sql.Char(6), defaultAlmacen);
             r.input('sMaquina', sql.VarChar(60), 'SYNC2K');
@@ -1992,7 +1992,8 @@ router.put('/:co_art', async (req, res) => {
             const check = await pool.request().input('co_art', sql.VarChar, coArtOri).query(
                 `SELECT validador, RTRIM(co_lin) AS co_lin, RTRIM(co_subl) AS co_subl,
                         RTRIM(co_cat) AS co_cat, RTRIM(co_color) AS co_color,
-                        RTRIM(co_ubicacion) AS co_ubicacion, tipo_imp, tipo_cos
+                        RTRIM(co_ubicacion) AS co_ubicacion, tipo_imp, tipo_cos,
+                        campo1, campo2, campo3, campo4, campo5, campo6, campo7, campo8
                  FROM saArticulo WHERE LTRIM(RTRIM(co_art)) = LTRIM(RTRIM(@co_art))`
             );
 
@@ -2073,14 +2074,18 @@ router.put('/:co_art', async (req, res) => {
             if (isNew) r.input('sI_Art_Des', sql.VarChar(120), null);
             r.input('sDis_Cen', sql.VarChar(sql.MAX), null);
             r.input('sReten_Iva_Tercero', sql.Char(16), null);
-            r.input('sCampo1', sql.VarChar(60), null);
-            r.input('sCampo2', sql.VarChar(60), null);
-            r.input('sCampo3', sql.VarChar(60), null);
-            r.input('sCampo4', sql.VarChar(60), null);
-            r.input('sCampo5', sql.VarChar(60), null);
-            r.input('sCampo6', sql.VarChar(60), null);
-            r.input('sCampo7', sql.VarChar(60), null);
-            r.input('sCampo8', sql.VarChar(60), null);
+            const resolveCampo = (key) => {
+                if (data[key] !== undefined) return data[key];
+                return isNew ? null : (row[key] ?? null);
+            };
+            r.input('sCampo1', sql.VarChar(60), resolveCampo('campo1'));
+            r.input('sCampo2', sql.VarChar(60), resolveCampo('campo2'));
+            r.input('sCampo3', sql.VarChar(60), resolveCampo('campo3'));
+            r.input('sCampo4', sql.VarChar(60), resolveCampo('campo4'));
+            r.input('sCampo5', sql.VarChar(60), resolveCampo('campo5'));
+            r.input('sCampo6', sql.VarChar(60), resolveCampo('campo6'));
+            r.input('sCampo7', sql.VarChar(60), resolveCampo('campo7'));
+            r.input('sCampo8', sql.VarChar(60), resolveCampo('campo8'));
 
             const auditUser = (req.profitUser || req.sqlAuth?.user || '999').substring(0, 10).toUpperCase();
 
@@ -2137,8 +2142,6 @@ router.put('/:co_art', async (req, res) => {
                         fe_us_mo   = GETDATE(),
                         relac_unidad = 0,
                         comentario = NULL,
-                        campo1 = NULL, campo2 = NULL, campo3 = NULL, campo4 = NULL,
-                        campo5 = NULL, campo6 = NULL, campo7 = NULL, campo8 = NULL,
                         co_ubicacion = CASE 
                             WHEN @is_new = 1 THEN ISNULL(@ubic, co_ubicacion)
                             WHEN @ubic IS NOT NULL THEN @ubic
