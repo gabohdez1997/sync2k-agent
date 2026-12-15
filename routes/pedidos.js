@@ -243,7 +243,7 @@ router.post('/', async (req, res) => {
         return res.status(400).json({ success: false, message: 'Campos obligatorios: co_cli, renglones' });
     }
 
-    if (data.is_contribuyente_especial === true && Array.isArray(data.renglones)) {
+    if ((data.can_retain_islr === true || data.is_contribuyente_especial === true) && Array.isArray(data.renglones)) {
         const hasFlete = data.renglones.some(r => {
             const co = String(r.co_art || '').trim().toUpperCase();
             const subl = String(r.co_subl || '').trim().toUpperCase();
@@ -263,7 +263,7 @@ router.post('/', async (req, res) => {
         if (hasFlete && hasCorte) {
             return res.status(400).json({
                 success: false,
-                message: 'El cliente es Contribuyente Especial y no se permite mezclar servicios de Flete y Corte en un mismo pedido debido a la retención de ISLR.'
+                message: 'El cliente aplica retención de ISLR y no se permite mezclar servicios de Flete y Corte en un mismo pedido.'
             });
         }
     }
@@ -286,7 +286,7 @@ router.post('/', async (req, res) => {
 
         const cli = resCli.recordset[0] || {};
 
-        // Validar que no se mezclen Flete y Corte si el cliente es Contribuyente Especial
+        // Validar que no se mezclen Flete y Corte si el cliente aplica retención de ISLR (Persona Jurídica / Contribuyente Especial u Ordinario)
         const cleanRif = String(cli.rif || data.client?.rif || '').toUpperCase().replace(/[\s.-]/g, '');
         const cleanCoCli = String(data.co_cli || '').toUpperCase().replace(/[\s.-]/g, '');
         const isNatural = /^[VEP]\d+$/.test(cleanRif) || /^\d+$/.test(cleanRif) || /^[VEP]\d+$/.test(cleanCoCli) || cli.tipo_per === '1' || cli.tipo_per === '2';
@@ -294,8 +294,9 @@ router.post('/', async (req, res) => {
         const porcEsp = Number(cli.porc_esp ?? 0);
         const isSpecialFromDb = !isNatural && hasSpecialFlag && porcEsp > 0;
         const isContribuyenteEspecial = data.is_contribuyente_especial !== undefined ? Boolean(data.is_contribuyente_especial) : isSpecialFromDb;
+        const canRetainIslr = data.can_retain_islr !== undefined ? Boolean(data.can_retain_islr) : (!isNatural || isContribuyenteEspecial);
 
-        if (isContribuyenteEspecial && Array.isArray(data.renglones)) {
+        if (canRetainIslr && Array.isArray(data.renglones)) {
             const hasFlete = data.renglones.some(r => {
                 const co = String(r.co_art || '').trim().toUpperCase();
                 const subl = String(r.co_subl || '').trim().toUpperCase();
@@ -313,7 +314,7 @@ router.post('/', async (req, res) => {
             });
 
             if (hasFlete && hasCorte) {
-                throw new Error('El cliente es Contribuyente Especial y no se permite mezclar servicios de Flete y Corte en un mismo pedido debido a la retención de ISLR.');
+                throw new Error('El cliente aplica retención de ISLR y no se permite mezclar servicios de Flete y Corte en un mismo pedido.');
             }
         }
         const usdCode = resUSD.recordset[0]?.co_mone || 'US$';
