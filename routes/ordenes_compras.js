@@ -54,12 +54,26 @@ router.get('/', async (req, res) => {
                     whereClauses.push("c.fec_emis < DATEADD(day, 1, @fec_h)");
                 }
                 if (status) {
-                    const statusVals = status.split(',').map(s => s.trim());
+                    const statusVals = String(status)
+                        .split(',')
+                        .map(s => {
+                            const trimmed = s.trim().toLowerCase();
+                            return trimmed === 'anulada' ? '3' : trimmed;
+                        })
+                        .filter(Boolean);
                     const statusClauses = [];
                     statusVals.forEach((val, idx) => {
                         const paramName = `status_val_${idx}`;
                         request.input(paramName, sql.Char(1), val);
-                        statusClauses.push(`c.status = @${paramName}`);
+                        statusClauses.push(`(
+                            CASE
+                                WHEN c.anulado = 1 THEN '3'
+                                WHEN NOT EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num) THEN '0'
+                                WHEN ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) <= 0 THEN '2'
+                                WHEN RTRIM(c.status) = '1' OR ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) < ISNULL((SELECT SUM(r.total_art) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) THEN '1'
+                                ELSE '0'
+                            END
+                        ) = @${paramName}`);
                     });
                     if (statusClauses.length > 0) {
                         whereClauses.push(`(${statusClauses.join(' OR ')})`);
