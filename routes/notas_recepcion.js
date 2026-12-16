@@ -310,7 +310,7 @@ router.get('/ordenes-pendientes/:doc_num', async (req, res) => {
                         FROM saOrdenCompra c
                         LEFT JOIN saProveedor p ON c.co_prov = p.co_prov
                         LEFT JOIN saCondicionPago cd ON c.co_cond = cd.co_cond
-                        WHERE c.doc_num = @doc_num
+                        WHERE LTRIM(RTRIM(c.doc_num)) = LTRIM(RTRIM(@doc_num))
                     `);
 
                 if (!headRes.recordset || headRes.recordset.length === 0) continue;
@@ -344,7 +344,7 @@ router.get('/ordenes-pendientes/:doc_num', async (req, res) => {
                         LEFT JOIN saArticulo a ON r.co_art = a.co_art
                         LEFT JOIN saUnidad u ON r.co_uni = u.co_uni
                         LEFT JOIN saAlmacen al ON r.co_alma = al.co_alma
-                        WHERE r.doc_num = @doc_num AND r.pendiente > 0
+                        WHERE LTRIM(RTRIM(r.doc_num)) = LTRIM(RTRIM(@doc_num)) AND ISNULL(r.pendiente, 0) > 0
                         ORDER BY r.reng_num ASC
                     `);
 
