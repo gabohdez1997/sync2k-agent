@@ -1458,7 +1458,7 @@ router.post('/', async (req, res) => {
                                    RTRIM(ISNULL(dv.doc_orig, '')) AS doc_orig,
                                    RTRIM(ISNULL(dv.nro_orig, '')) AS nro_orig,
                                    CONVERT(VARCHAR(10), dv.fec_emis, 120) AS fec_emis_str
-                            FROM saDocumentoVenta dv
+                            FROM saDocumentoVenta dv WITH (UPDLOCK, ROWLOCK)
                             LEFT JOIN saFacturaVenta fv
                                 ON LTRIM(RTRIM(dv.co_tipo_doc)) = 'FACT'
                                AND fv.doc_num = dv.nro_doc
@@ -1548,6 +1548,11 @@ router.post('/', async (req, res) => {
                 let diffBs = 0;
 
                 let totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
+                const isExclusiveNcRetention = isNcLine && hasLineRetention && finalMontCob <= 0.005;
+                if (queryTypes.includes(docTypeUpper) && !isExclusiveNcRetention && docSaldo <= 0.01 && totalRebaje > 0.01) {
+                    throw new Error(`El documento ${docTypeUpper} ${line.nro_doc.trim()} ya fue cobrado en su totalidad (saldo Bs. 0,00). Recargue la pantalla para actualizar los documentos pendientes.`);
+                }
+
                 const isFactura = docTypeUpper === 'FACT';
                 const isPreviousDateDoc = docFecEmisStr && docFecEmisStr < cobroFechaStr;
                 const rateCobro = Number(data.tasa || 1);
@@ -1568,10 +1573,11 @@ router.post('/', async (req, res) => {
                     // Control de Saldo Máximo (Capping): El rebaje total no puede exceder el saldo actual del documento
                     if (totalRebaje > docSaldo) {
                         const excess = totalRebaje - docSaldo;
-                        finalMontCob = Math.max(0, finalMontCob - excess);
-                        if (generarDiferencial && isFactura) {
-                            diffBs = diffBs + excess;
+                        const maxOverpayTolerance = Math.max(25.0, (rateCobro > 0 ? rateCobro : docTasa) * 0.05);
+                        if (excess > maxOverpayTolerance) {
+                            throw new Error(`El monto aplicado a ${docTypeUpper} ${line.nro_doc.trim()} excede su saldo pendiente actual (saldo Bs. ${docSaldo.toFixed(2)}). Recargue la pantalla para actualizar los documentos pendientes.`);
                         }
+                        finalMontCob = Math.max(0, finalMontCob - excess);
                         totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
                     } else if (!creditDocTypes.includes(docTypeUpper) && docSaldo > 0 && (docSaldo - totalRebaje) > 0) {
                         // Tolerancia contable de redondeo al saldar documentos de débito en divisa o bolívares:
@@ -3046,7 +3052,7 @@ router.put('/:cob_num', async (req, res) => {
                                    RTRIM(ISNULL(dv.doc_orig, '')) AS doc_orig,
                                    RTRIM(ISNULL(dv.nro_orig, '')) AS nro_orig,
                                    CONVERT(VARCHAR(10), dv.fec_emis, 120) AS fec_emis_str
-                            FROM saDocumentoVenta dv
+                            FROM saDocumentoVenta dv WITH (UPDLOCK, ROWLOCK)
                             LEFT JOIN saFacturaVenta fv
                                 ON LTRIM(RTRIM(dv.co_tipo_doc)) = 'FACT'
                                AND fv.doc_num = dv.nro_doc
@@ -3135,6 +3141,11 @@ router.put('/:cob_num', async (req, res) => {
                 let diffBs = 0;
 
                 let totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
+                const isExclusiveNcRetention = isNcLine && hasLineRetention && finalMontCob <= 0.005;
+                if (queryTypes.includes(docTypeUpper) && !isExclusiveNcRetention && docSaldo <= 0.01 && totalRebaje > 0.01) {
+                    throw new Error(`El documento ${docTypeUpper} ${line.nro_doc.trim()} ya fue cobrado en su totalidad (saldo Bs. 0,00). Recargue la pantalla para actualizar los documentos pendientes.`);
+                }
+
                 const isFactura = docTypeUpper === 'FACT';
                 const isPreviousDateDoc = docFecEmisStr && docFecEmisStr < cobroFechaStr;
 
@@ -3150,10 +3161,11 @@ router.put('/:cob_num', async (req, res) => {
                 } else {
                     if (totalRebaje > docSaldo) {
                         const excess = totalRebaje - docSaldo;
-                        finalMontCob = Math.max(0, finalMontCob - excess);
-                        if (generarDiferencial && isFactura) {
-                            diffBs = diffBs + excess;
+                        const maxOverpayTolerance = Math.max(25.0, (rateCobro > 0 ? rateCobro : docTasa) * 0.05);
+                        if (excess > maxOverpayTolerance) {
+                            throw new Error(`El monto aplicado a ${docTypeUpper} ${line.nro_doc.trim()} excede su saldo pendiente actual (saldo Bs. ${docSaldo.toFixed(2)}). Recargue la pantalla para actualizar los documentos pendientes.`);
                         }
+                        finalMontCob = Math.max(0, finalMontCob - excess);
                         totalRebaje = finalMontCob + adjustedMontoRetencionIva + adjustedMontoRetencion;
                     } else if (!creditDocTypes.includes(docTypeUpper) && docSaldo > 0 && (docSaldo - totalRebaje) > 0) {
                         // Tolerancia contable de redondeo al saldar en divisa o bolívares
