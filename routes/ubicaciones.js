@@ -31,6 +31,7 @@ const { executeWrite, writeResponse, padProfit } = require('../helpers/multiSede
 router.get('/', async (req, res) => {
     try {
         const requestedSede = req.query.sede || req.query.sede_id;
+        const coAlma = String(req.query.co_alma || '').trim();
         let servers = getServers();
         if (requestedSede && requestedSede !== "Todas") {
             servers = servers.filter(srv => srv.id === requestedSede || srv.name === requestedSede);
@@ -42,13 +43,48 @@ router.get('/', async (req, res) => {
             try {
                 const pool = await getPool(srv.id, req.sqlAuth);
                 const r = pool.request();
-                
-                let query = `
-                    SELECT RTRIM(co_ubicacion) AS id, RTRIM(des_ubicacion) AS descripcion,
-                           RTRIM(co_ubicacion) AS co_ubicacion, RTRIM(des_ubicacion) AS des_ubicacion
-                    FROM saUbicacion
-                    ORDER BY des_ubicacion
-                `;
+                let query = '';
+
+                if (coAlma) {
+                    r.input('co_alma', sql.Char(6), padProfit(coAlma, 6));
+                    query = `
+                        SELECT RTRIM(u.co_ubicacion) AS id,
+                               RTRIM(u.des_ubicacion) AS descripcion,
+                               RTRIM(u.co_ubicacion) AS co_ubicacion,
+                               RTRIM(u.des_ubicacion) AS des_ubicacion,
+                               ISNULL(agg.art_count, 0) AS art_count,
+                               CAST(CASE WHEN ISNULL(agg.art_count, 0) > 0 THEN 1 ELSE 0 END AS BIT) AS in_warehouse
+                        FROM saUbicacion u
+                        LEFT JOIN (
+                            SELECT loc_code, COUNT(DISTINCT co_art) AS art_count
+                            FROM (
+                                SELECT LTRIM(RTRIM(co_ubicacion)) AS loc_code, co_art
+                                FROM saArtUbicacion
+                                WHERE LTRIM(RTRIM(co_alma)) = LTRIM(RTRIM(@co_alma))
+                                  AND NULLIF(LTRIM(RTRIM(co_ubicacion)), '') IS NOT NULL
+                                UNION ALL
+                                SELECT LTRIM(RTRIM(co_ubicacion2)) AS loc_code, co_art
+                                FROM saArtUbicacion
+                                WHERE LTRIM(RTRIM(co_alma)) = LTRIM(RTRIM(@co_alma))
+                                  AND NULLIF(LTRIM(RTRIM(co_ubicacion2)), '') IS NOT NULL
+                                UNION ALL
+                                SELECT LTRIM(RTRIM(co_ubicacion3)) AS loc_code, co_art
+                                FROM saArtUbicacion
+                                WHERE LTRIM(RTRIM(co_alma)) = LTRIM(RTRIM(@co_alma))
+                                  AND NULLIF(LTRIM(RTRIM(co_ubicacion3)), '') IS NOT NULL
+                            ) t
+                            GROUP BY loc_code
+                        ) agg ON LTRIM(RTRIM(u.co_ubicacion)) = agg.loc_code
+                        ORDER BY u.des_ubicacion
+                    `;
+                } else {
+                    query = `
+                        SELECT RTRIM(co_ubicacion) AS id, RTRIM(des_ubicacion) AS descripcion,
+                               RTRIM(co_ubicacion) AS co_ubicacion, RTRIM(des_ubicacion) AS des_ubicacion
+                        FROM saUbicacion
+                        ORDER BY des_ubicacion
+                    `;
+                }
                 
                 const dbRes = await r.query(query);
                 return dbRes.recordset.map(u => ({ ...u, sede_id: srv.id, sede_nombre: srv.name }));
