@@ -2977,13 +2977,25 @@ router.post('/preview-price-changes', async (req, res) => {
 
         const pool = await getPool(targetSede.id, req.sqlAuth);
 
-        // Filtrar y limpiar códigos de artículos
-        const validItems = items.filter(it => it && it.co_art && String(it.co_art).trim().length > 0);
+        // Filtrar, limpiar y deduplicar por co_art (conservar el mayor costo nuevo)
+        const dedupedMap = new Map();
+        const getCostoNuevo = (it) =>
+            Number(it.nuevo_costo_usd != null ? it.nuevo_costo_usd : (it.costo_usd != null ? it.costo_usd : (it.cost_unit_om != null ? it.cost_unit_om : it.cost_unit))) || 0;
+
+        for (const it of items) {
+            const coArt = it && it.co_art ? String(it.co_art).trim() : '';
+            if (!coArt) continue;
+            const prev = dedupedMap.get(coArt);
+            if (!prev || getCostoNuevo(it) > getCostoNuevo(prev)) {
+                dedupedMap.set(coArt, { ...it, co_art: coArt });
+            }
+        }
+        const validItems = Array.from(dedupedMap.values());
         if (validItems.length === 0) {
             return res.json({ success: true, hasChanges: false, changes: [] });
         }
 
-        const coArts = [...new Set(validItems.map(it => String(it.co_art).trim()))];
+        const coArts = validItems.map(it => it.co_art);
         const idsClause = coArts.map(id => `'${id.replace(/'/g, "''")}'`).join(',');
 
         // 1. Obtener datos de artículos, último costo de compra, precios y márgenes
