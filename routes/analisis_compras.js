@@ -102,6 +102,33 @@ router.get('/', async (req, res) => {
                 FROM saOrdenCompra c JOIN saOrdenCompraReng r ON c.doc_num = r.doc_num
                 WHERE c.anulado = 0 AND c.status IN ('0', '1') AND r.pendiente > 0
                 GROUP BY r.co_art
+            ),
+            ult_recepcion AS (
+                SELECT r.co_art, MAX(n.fec_emis) AS fecha
+                FROM saNotaRecepcionCompraReng r
+                INNER JOIN saNotaRecepcionCompra n ON r.doc_num = n.doc_num
+                WHERE n.anulado = 0 AND ISNULL(r.total_art, 0) > 0
+                GROUP BY r.co_art
+            ),
+            ult_ajuste_entrada AS (
+                SELECT r.co_art, MAX(a.fecha) AS fecha
+                FROM saAjusteReng r
+                INNER JOIN saAjuste a ON r.ajue_num = a.ajue_num
+                LEFT JOIN saTipoAjuste ta ON r.co_tipo = ta.co_tipo
+                WHERE a.anulado = 0
+                  AND ISNULL(r.total_art, 0) > 0
+                  AND (
+                      UPPER(RTRIM(ISNULL(ta.tipo_trans, ''))) IN ('0', 'E', 'ENT')
+                      OR (
+                          RTRIM(ISNULL(ta.tipo_trans, '')) = ''
+                          AND (
+                              RTRIM(r.co_tipo) = '01'
+                              OR UPPER(RTRIM(r.co_tipo)) LIKE '%ENT%'
+                              OR UPPER(RTRIM(r.co_tipo)) LIKE '%IN%'
+                          )
+                      )
+                  )
+                GROUP BY r.co_art
             )
             SELECT 
                 a.co_art,
@@ -124,9 +151,25 @@ router.get('/', async (req, res) => {
                 MAX(CASE WHEN v.tipo_transaccion = 'VENTA' AND v.fecha >= @start AND v.fecha <= @end THEN v.cantidad ELSE NULL END) as cant_max_doc,
                 MIN(CASE WHEN v.tipo_transaccion = 'VENTA' AND v.fecha >= @start AND v.fecha <= @end AND v.cantidad > 0 THEN v.cantidad ELSE NULL END) as cant_min_doc,
                 AVG(CASE WHEN v.tipo_transaccion = 'RECEPCION' AND v.fecha >= @start AND v.fecha <= @end AND v.dias_reposicion > 0 THEN (v.dias_reposicion * 1.0) ELSE NULL END) as tiempo_reposicion_promedio,
-                STDEV(CASE WHEN v.tipo_transaccion = 'VENTA' AND v.fecha >= @start AND v.fecha <= @end THEN v.cantidad ELSE NULL END) as desviacion_ventas
+                STDEV(CASE WHEN v.tipo_transaccion = 'VENTA' AND v.fecha >= @start AND v.fecha <= @end THEN v.cantidad ELSE NULL END) as desviacion_ventas,
+                CASE
+                    WHEN MAX(ur.fecha) IS NOT NULL AND MAX(ua.fecha) IS NOT NULL THEN
+                        CONVERT(VARCHAR(10), CASE WHEN MAX(ur.fecha) >= MAX(ua.fecha) THEN MAX(ur.fecha) ELSE MAX(ua.fecha) END, 23)
+                    WHEN MAX(ur.fecha) IS NOT NULL THEN CONVERT(VARCHAR(10), MAX(ur.fecha), 23)
+                    WHEN MAX(ua.fecha) IS NOT NULL THEN CONVERT(VARCHAR(10), MAX(ua.fecha), 23)
+                    ELSE NULL
+                END as fecha_ultimo_ingreso,
+                CASE
+                    WHEN MAX(ur.fecha) IS NOT NULL AND MAX(ua.fecha) IS NOT NULL THEN
+                        CASE WHEN MAX(ur.fecha) >= MAX(ua.fecha) THEN 'RECEPCION' ELSE 'AJUSTE_ENT' END
+                    WHEN MAX(ur.fecha) IS NOT NULL THEN 'RECEPCION'
+                    WHEN MAX(ua.fecha) IS NOT NULL THEN 'AJUSTE_ENT'
+                    ELSE NULL
+                END as tipo_ultimo_ingreso
             FROM saArticulo a
             LEFT JOIN v_compras_inventario v ON a.co_art = v.co_art
+            LEFT JOIN ult_recepcion ur ON a.co_art = ur.co_art
+            LEFT JOIN ult_ajuste_entrada ua ON a.co_art = ua.co_art
             LEFT JOIN saLineaArticulo l ON a.co_lin = l.co_lin
             LEFT JOIN saSubLinea sl ON a.co_subl = sl.co_subl AND a.co_lin = sl.co_lin
             LEFT JOIN saCatArticulo c ON a.co_cat = c.co_cat
@@ -269,6 +312,12 @@ router.get('/', async (req, res) => {
             const cant_docs_exitosos = Number(item.cant_docs_exitosos) || 0;
             const cant_max_doc = Number(item.cant_max_doc) || 0;
             const cant_min_doc = Number(item.cant_min_doc) || 0;
+            const fecha_ultimo_ingreso = item.fecha_ultimo_ingreso
+                ? String(item.fecha_ultimo_ingreso).trim().slice(0, 10)
+                : null;
+            const tipo_ultimo_ingreso = item.tipo_ultimo_ingreso
+                ? String(item.tipo_ultimo_ingreso).trim()
+                : null;
 
             return {
                 ...item,
@@ -278,6 +327,8 @@ router.get('/', async (req, res) => {
                 cant_docs_exitosos,
                 cant_max_doc,
                 cant_min_doc,
+                fecha_ultimo_ingreso,
+                tipo_ultimo_ingreso,
                 co_lin,
                 des_lin,
                 co_subl,
