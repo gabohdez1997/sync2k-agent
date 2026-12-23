@@ -187,7 +187,8 @@ router.get('/ordenes-pendientes', async (req, res) => {
                 let whereClauses = [
                     "c.anulado = 0",
                     "c.status IN ('0', '1')", // Sin procesar o parcialmente procesada
-                    "EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num AND r.pendiente > 0)"
+                    "EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num AND r.pendiente > 0)",
+                    "(NULLIF(LTRIM(RTRIM(ISNULL(c.campo1, ''))), '') IS NULL OR UPPER(LTRIM(RTRIM(c.campo1))) = 'AUTORIZADA')"
                 ];
 
                 if (search) {
@@ -303,6 +304,10 @@ router.get('/ordenes-pendientes/:doc_num', async (req, res) => {
                             c.total_neto,
                             c.status,
                             c.anulado,
+                            CASE
+                                WHEN UPPER(LTRIM(RTRIM(ISNULL(c.campo1, '')))) = 'PENDIENTE' THEN 'PENDIENTE'
+                                ELSE 'AUTORIZADA'
+                            END AS auth_status,
                             RTRIM(c.co_us_in) AS co_us_in,
                             RTRIM(c.comentario) AS comentario,
                             '${srv.name || srv.id}' AS sede_nombre,
@@ -315,6 +320,12 @@ router.get('/ordenes-pendientes/:doc_num', async (req, res) => {
 
                 if (!headRes.recordset || headRes.recordset.length === 0) continue;
                 const orderHeader = headRes.recordset[0];
+                if (String(orderHeader.auth_status || '').trim().toUpperCase() === 'PENDIENTE') {
+                    return res.status(400).json({
+                        success: false,
+                        message: `La Orden de Compra ${orderHeader.doc_num} está pendiente de autorización y no puede importarse en recepciones.`
+                    });
+                }
 
                 // 2. Renglones con cantidades pendientes
                 const rengRes = await pool.request()
@@ -530,6 +541,28 @@ router.post('/', async (req, res) => {
             await transaction.begin();
 
             try {
+                // 0. Validar que ninguna Orden de Compra referenciada esté pendiente de autorización
+                const ocNums = [...new Set(
+                    (data.renglones || [])
+                        .map(r => String(r?.num_doc || '').trim())
+                        .filter(Boolean)
+                )];
+                for (const ocNum of ocNums) {
+                    const ocAuthRes = await transaction.request()
+                        .input('oc_auth_num', sql.Char(20), padProfit(ocNum, 20))
+                        .query(`
+                            SELECT TOP 1 RTRIM(doc_num) AS doc_num,
+                                   UPPER(LTRIM(RTRIM(ISNULL(campo1, '')))) AS campo1
+                            FROM saOrdenCompra
+                            WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@oc_auth_num))
+                        `);
+                    if (ocAuthRes.recordset?.length > 0 && ocAuthRes.recordset[0].campo1 === 'PENDIENTE') {
+                        const errAuth = new Error(`La Orden de Compra ${ocAuthRes.recordset[0].doc_num} está pendiente de autorización y no puede recepcionarse.`);
+                        errAuth.statusCode = 400;
+                        throw errAuth;
+                    }
+                }
+
                 // 1. Obtener sucursal y almacenes válidos de la sede
                 let defSucu = '01';
                 let validAlmacenes = [];
@@ -1114,7 +1147,8 @@ router.post('/', async (req, res) => {
         return writeResponse(res, results, 'Nota de recepción procesada exitosamente.');
     } catch (error) {
         console.error("❌ [AGENT] Error general al procesar nota de recepción:", error);
-        res.status(500).json({ success: false, message: error.message || 'Error al guardar la nota de recepción.' });
+        const statusCode = error?.statusCode === 400 ? 400 : 500;
+        res.status(statusCode).json({ success: false, message: error.message || 'Error al guardar la nota de recepción.' });
     }
 });
 

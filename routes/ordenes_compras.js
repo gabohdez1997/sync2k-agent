@@ -18,7 +18,7 @@ router.get('/', async (req, res) => {
     try {
         const page  = parseInt(req.query.page)  || 1;
         const limit = parseInt(req.query.limit) || 12;
-        const { sede, doc_num, co_prov, co_us_in, fec_d, fec_h, search, status, only_available, only_pending } = req.query;
+        const { sede, doc_num, co_prov, co_us_in, fec_d, fec_h, search, status, only_available, only_pending, only_authorized, auth_status } = req.query;
         
         const servers = getServers();
         const targets = sede ? servers.filter(s => s.id === sede) : servers;
@@ -82,6 +82,17 @@ router.get('/', async (req, res) => {
                 if (only_available === 'true' || only_pending === 'true') {
                     whereClauses.push("c.anulado = 0 AND EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num AND r.pendiente > 0)");
                 }
+                if (only_authorized === 'true' || only_authorized === true) {
+                    whereClauses.push("(NULLIF(LTRIM(RTRIM(ISNULL(c.campo1, ''))), '') IS NULL OR UPPER(LTRIM(RTRIM(c.campo1))) = 'AUTORIZADA')");
+                }
+                if (auth_status) {
+                    const normalizedAuth = String(auth_status).trim().toUpperCase();
+                    if (normalizedAuth === 'PENDIENTE') {
+                        whereClauses.push("UPPER(LTRIM(RTRIM(ISNULL(c.campo1, '')))) = 'PENDIENTE'");
+                    } else if (normalizedAuth === 'AUTORIZADA') {
+                        whereClauses.push("(NULLIF(LTRIM(RTRIM(ISNULL(c.campo1, ''))), '') IS NULL OR UPPER(LTRIM(RTRIM(c.campo1))) = 'AUTORIZADA')");
+                    }
+                }
 
                 const whereSQL = whereClauses.join(" AND ");
                 
@@ -104,6 +115,12 @@ router.get('/', async (req, res) => {
                            END AS tasa,
                            c.total_neto, c.total_bruto, c.monto_imp,
                            RTRIM(c.co_cond) AS co_cond, RTRIM(cd.cond_des) AS cond_des,
+                           CASE
+                               WHEN UPPER(LTRIM(RTRIM(ISNULL(c.campo1, '')))) = 'PENDIENTE' THEN 'PENDIENTE'
+                               ELSE 'AUTORIZADA'
+                           END AS auth_status,
+                           NULLIF(RTRIM(ISNULL(c.campo2, '')), '') AS auth_by,
+                           NULLIF(RTRIM(ISNULL(c.campo3, '')), '') AS auth_at,
                            CASE 
                                WHEN c.anulado = 1 THEN '3'
                                WHEN NOT EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num) THEN '0'
@@ -168,6 +185,15 @@ router.get('/:doc_num', async (req, res) => {
                                END AS tasa,
                                c.total_bruto, c.monto_imp, c.total_neto,
                                 RTRIM(c.comentario) AS comentario,
+                                RTRIM(ISNULL(c.campo1, '')) AS campo1,
+                                RTRIM(ISNULL(c.campo2, '')) AS campo2,
+                                RTRIM(ISNULL(c.campo3, '')) AS campo3,
+                                CASE
+                                    WHEN UPPER(LTRIM(RTRIM(ISNULL(c.campo1, '')))) = 'PENDIENTE' THEN 'PENDIENTE'
+                                    ELSE 'AUTORIZADA'
+                                END AS auth_status,
+                                NULLIF(RTRIM(ISNULL(c.campo2, '')), '') AS auth_by,
+                                NULLIF(RTRIM(ISNULL(c.campo3, '')), '') AS auth_at,
                                 RTRIM(c.campo8) AS campo8,
                                 RTRIM(c.dir_ent) AS dir_ent,
                                 RTRIM(c.co_us_in) AS co_us_in,
@@ -458,9 +484,9 @@ router.post('/', async (req, res) => {
             const finalTax  = rawTaxVal === '' ? null : rawTaxVal;
             rH.input('sSalestax',         sql.Char(8),          finalTax);
             rH.input('sDis_Cen',          sql.VarChar(sql.MAX), existingHeader?.dis_cen || '');
-            rH.input('sCampo1',           sql.VarChar(60),      data.campo1 || existingHeader?.campo1 || null);
-            rH.input('sCampo2',           sql.VarChar(60),      data.campo2 || existingHeader?.campo2 || null);
-            rH.input('sCampo3',           sql.VarChar(60),      data.campo3 || existingHeader?.campo3 || null);
+            rH.input('sCampo1',           sql.VarChar(60),      Object.prototype.hasOwnProperty.call(data, 'campo1') ? (data.campo1 ? String(data.campo1).substring(0, 60) : null) : (existingHeader?.campo1 || null));
+            rH.input('sCampo2',           sql.VarChar(60),      Object.prototype.hasOwnProperty.call(data, 'campo2') ? (data.campo2 ? String(data.campo2).substring(0, 60) : null) : (existingHeader?.campo2 || null));
+            rH.input('sCampo3',           sql.VarChar(60),      Object.prototype.hasOwnProperty.call(data, 'campo3') ? (data.campo3 ? String(data.campo3).substring(0, 60) : null) : (existingHeader?.campo3 || null));
             rH.input('sCampo4',           sql.VarChar(60),      data.campo4 || existingHeader?.campo4 || null);
             rH.input('sCampo5',           sql.VarChar(60),      data.campo5 || existingHeader?.campo5 || null);
             rH.input('sCampo6',           sql.VarChar(60),      data.campo6 || existingHeader?.campo6 || null);
@@ -938,6 +964,86 @@ router.post('/:doc_num/procesar', async (req, res) => {
         return writeResponse(res, outcome);
     } catch (error) {
         res.status(500).json({ success: false, message: 'Error al procesar orden de compra parcialmente procesada.', error: error.message });
+    }
+});
+
+// --- AUTORIZAR ORDEN DE COMPRA ---
+router.post('/:doc_num/authorize', async (req, res) => {
+    try {
+        const { doc_num } = req.params;
+        const { sede } = req.query;
+        const body = req.body || {};
+        const auditUser = (req.profitUser || body.co_us_mo || 'API').substring(0, 6).toUpperCase();
+        const authBy = String(body.auth_by || auditUser).trim().substring(0, 60);
+        const now = new Date();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const defaultAuthAt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+        const authAt = String(body.auth_at || defaultAuthAt).trim().substring(0, 60);
+
+        const outcome = await executeWrite(sede || null, req.sqlAuth, async (pool) => {
+            const resH = await pool.request()
+                .input('doc_num', sql.VarChar, doc_num)
+                .query(`
+                    SELECT
+                        RTRIM(c.doc_num) AS doc_num,
+                        c.anulado,
+                        RTRIM(c.co_us_in) AS co_us_in,
+                        RTRIM(c.co_prov) AS co_prov,
+                        RTRIM(ISNULL(p.prov_des, c.co_prov)) AS prov_des,
+                        CASE
+                            WHEN c.anulado = 1 THEN '3'
+                            WHEN NOT EXISTS (SELECT 1 FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num) THEN '0'
+                            WHEN ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) <= 0 THEN '2'
+                            WHEN RTRIM(c.status) = '1' OR ISNULL((SELECT SUM(r.pendiente) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) < ISNULL((SELECT SUM(r.total_art) FROM saOrdenCompraReng r WHERE r.doc_num = c.doc_num), 0) THEN '1'
+                            ELSE '0'
+                        END AS effective_status
+                    FROM saOrdenCompra c
+                    LEFT JOIN saProveedor p ON c.co_prov = p.co_prov
+                    WHERE LTRIM(RTRIM(c.doc_num)) = LTRIM(RTRIM(@doc_num))
+                `);
+
+            if (!resH.recordset.length) {
+                throw new Error('Orden de compra no existe.');
+            }
+            const header = resH.recordset[0];
+            if (header.anulado) {
+                throw new Error(`La orden de compra ${header.doc_num} está anulada y no se puede autorizar.`);
+            }
+            if (String(header.effective_status || '').trim() === '2') {
+                throw new Error(`La orden de compra ${header.doc_num} ya fue procesada totalmente.`);
+            }
+
+            await pool.request()
+                .input('doc_num', sql.Char(20), padProfit(header.doc_num, 20))
+                .input('campo1', sql.VarChar(60), 'AUTORIZADA')
+                .input('campo2', sql.VarChar(60), authBy)
+                .input('campo3', sql.VarChar(60), authAt)
+                .input('auditUser', sql.Char(6), padProfit(auditUser, 6))
+                .query(`
+                    UPDATE saOrdenCompra
+                    SET campo1 = @campo1,
+                        campo2 = @campo2,
+                        campo3 = @campo3,
+                        fe_us_mo = GETDATE(),
+                        co_us_mo = @auditUser
+                    WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num))
+                `);
+
+            return {
+                success: true,
+                doc_num: header.doc_num,
+                auth_status: 'AUTORIZADA',
+                auth_by: authBy,
+                auth_at: authAt,
+                co_us_in: header.co_us_in,
+                co_prov: header.co_prov,
+                prov_des: header.prov_des
+            };
+        });
+
+        return writeResponse(res, outcome);
+    } catch (error) {
+        return res.status(500).json({ success: false, message: 'Error al autorizar orden de compra.', error: error.message });
     }
 });
 
