@@ -75,14 +75,14 @@ router.get('/', async (req, res) => {
                             ) t
                             GROUP BY loc_code
                         ) agg ON LTRIM(RTRIM(u.co_ubicacion)) = agg.loc_code
-                        ORDER BY u.des_ubicacion
+                        ORDER BY u.co_ubicacion
                     `;
                 } else {
                     query = `
                         SELECT RTRIM(co_ubicacion) AS id, RTRIM(des_ubicacion) AS descripcion,
                                RTRIM(co_ubicacion) AS co_ubicacion, RTRIM(des_ubicacion) AS des_ubicacion
                         FROM saUbicacion
-                        ORDER BY des_ubicacion
+                        ORDER BY co_ubicacion
                     `;
                 }
                 
