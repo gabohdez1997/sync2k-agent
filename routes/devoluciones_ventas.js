@@ -562,7 +562,7 @@ router.post('/', async (req, res) => {
             const facRengCheck = await pool.request().input('doc_num', sql.VarChar, facturaNum).query(`
                 SELECT reng_num, RTRIM(co_art) AS co_art, total_art, ISNULL(total_dev, 0) AS total_dev, rowguid,
                        RTRIM(co_alma) AS co_alma, RTRIM(co_uni) AS co_uni, RTRIM(co_precio) AS co_precio,
-                       tipo_imp, porc_imp, prec_vta
+                       tipo_imp, porc_imp, prec_vta, reng_neto, monto_imp
                 FROM saFacturaVentaReng
                 WHERE LTRIM(RTRIM(doc_num)) = LTRIM(RTRIM(@doc_num))
             `);
@@ -632,22 +632,57 @@ router.post('/', async (req, res) => {
                 tasaDoc = currentTasa;
             }
 
+            const findOrigReng = (item) => {
+                if (item.rowguid_doc && mapRengOrig.has(String(item.rowguid_doc).toLowerCase())) {
+                    return mapRengOrig.get(String(item.rowguid_doc).toLowerCase());
+                }
+                if (item.reng_num && mapRengOrig.has(String(item.reng_num))) {
+                    return mapRengOrig.get(String(item.reng_num));
+                }
+                return null;
+            };
+
+            const resolveReturnLineAmounts = (item, origReng) => {
+                const qty = Number(item.cantidad || 0);
+                const prcUSD = Number(item.precio || 0);
+                const pImp = Number(item.porc_imp || 0);
+                const sameTasa = Math.abs(tasaDoc - Number(facOrig.tasa || tasaDoc)) < 0.0001;
+                const isFullUnreturnedLine =
+                    origReng &&
+                    sameTasa &&
+                    Number(origReng.total_dev || 0) === 0 &&
+                    Math.abs(qty - Number(origReng.total_art)) < 0.00001 &&
+                    origReng.reng_neto != null;
+
+                if (isFullUnreturnedLine) {
+                    const prcBs = Number(origReng.prec_vta) > 0 ? Number(origReng.prec_vta) : prcUSD * tasaDoc;
+                    const subBs = Math.round(Number(origReng.reng_neto) * 100) / 100;
+                    const impBs = pImp > 0
+                        ? Math.round(Number(origReng.monto_imp ?? ((subBs * pImp) / 100)) * 100) / 100
+                        : 0;
+                    return { prcBs, subBs, impBs };
+                }
+
+                const prcBs = prcUSD * tasaDoc;
+                const subBs = Math.round((qty * prcBs) * 100) / 100;
+                const impBs = Math.round(((subBs * pImp) / 100) * 100) / 100;
+                return { prcBs, subBs, impBs };
+            };
+
             // Calcular montos en Bs y USD
             let totalBrutoBs = 0;
             let totalImpBs   = 0;
 
             data.renglones.forEach(item => {
-                const qty = Number(item.cantidad || 0);
-                const prcUSD = Number(item.precio || 0);
-                const pImp = Number(item.porc_imp || 0);
-
-                const prcBs = prcUSD * tasaDoc;
-                const subBs = Math.round((qty * prcBs) * 100) / 100;
-                const impBs = Math.round(((subBs * pImp) / 100) * 100) / 100;
+                const origReng = findOrigReng(item);
+                const { subBs, impBs } = resolveReturnLineAmounts(item, origReng);
 
                 totalBrutoBs += subBs;
                 totalImpBs   += impBs;
             });
+
+            totalBrutoBs = Math.round(totalBrutoBs * 100) / 100;
+            totalImpBs   = Math.round(totalImpBs * 100) / 100;
 
             const facOtros1 = Number(facOrig.otros1 || 0);
             const facBruto = Number(facOrig.total_bruto || 0);
@@ -757,19 +792,11 @@ router.post('/', async (req, res) => {
                     const pImp = Number(item.porc_imp || 0);
                     const coPrecio = String(item.co_precio || '01').trim().substring(0, 6);
 
-                    const prcBs = prcUSD * tasaDoc;
-                    const subBs = Math.round((qty * prcBs) * 100) / 100;
-                    const impBs = Math.round(((subBs * pImp) / 100) * 100) / 100;
-
                     const finalUni = String(item.co_uni || '01').trim();
                     const rowguidDocVal = (item.rowguid_doc && String(item.rowguid_doc).trim()) ? String(item.rowguid_doc).trim() : null;
 
-                    let origReng = null;
-                    if (item.rowguid_doc && mapRengOrig.has(String(item.rowguid_doc).toLowerCase())) {
-                        origReng = mapRengOrig.get(String(item.rowguid_doc).toLowerCase());
-                    } else if (item.reng_num && mapRengOrig.has(String(item.reng_num))) {
-                        origReng = mapRengOrig.get(String(item.reng_num));
-                    }
+                    const origReng = findOrigReng(item);
+                    const { prcBs, subBs, impBs } = resolveReturnLineAmounts(item, origReng);
 
                     let targetAlma = (item.co_alma || '').trim();
                     if (!targetAlma || !validAlmacenes.has(targetAlma.toUpperCase())) {
