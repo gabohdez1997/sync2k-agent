@@ -124,7 +124,7 @@ router.get('/:doc_num', async (req, res) => {
                                RTRIM(cl.rif) AS rif, RTRIM(cl.direc1) AS direc1, 
                                RTRIM(cl.telefonos) AS telefonos, RTRIM(cl.email) AS email,
                                RTRIM(cl.co_zon) AS co_zon, RTRIM(z.zon_des) AS zon_des, 
-                               cl.contribu_e, cl.porc_esp,
+                               RTRIM(cl.tipo_per) AS tipo_per, cl.contrib, cl.contribu_e, cl.porc_esp,
                                CASE 
                                    WHEN c.anulado = 1 THEN '3'
                                    WHEN NOT EXISTS (SELECT 1 FROM saCotizacionClienteReng r WHERE r.doc_num = c.doc_num) THEN '0'
