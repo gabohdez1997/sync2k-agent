@@ -294,4 +294,83 @@ router.put('/:id', async (req, res) => {
     }
 });
 
+/**
+ * @swagger
+ * /api/v1/ubicaciones/{id}:
+ *   delete:
+ *     summary: Eliminar una ubicación existente (si no está asignada a artículos)
+ *     tags: [Ubicaciones]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema:
+ *           type: string
+ *         description: ID de la ubicación a eliminar
+ *       - in: query
+ *         name: sede
+ *         schema:
+ *           type: string
+ *         description: ID o nombre de la sede
+ *     responses:
+ *       200:
+ *         description: Ubicación eliminada
+ *       400:
+ *         description: Falta el código de ubicación
+ *       500:
+ *         description: Error del servidor
+ */
+router.delete('/:id', async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        if (!id) {
+            return res.status(400).json({ success: false, message: 'Falta el código de ubicación.' });
+        }
+
+        const requestedSede = req.query.sede || req.query.sede_id || req.body?.sede || req.body?.sede_id || null;
+        const outcome = await executeWrite(requestedSede, req.sqlAuth, async (pool) => {
+            const check = await pool.request()
+                .input('id', sql.VarChar, id)
+                .query('SELECT 1 FROM saUbicacion WHERE LTRIM(RTRIM(co_ubicacion)) = LTRIM(RTRIM(@id))');
+            if (check.recordset.length === 0) {
+                throw new Error('La ubicación no existe.');
+            }
+
+            const refs = await pool.request()
+                .input('id', sql.VarChar, id)
+                .query(`
+                    SELECT COUNT(DISTINCT co_art) AS total FROM (
+                        SELECT co_art FROM saArtUbicacion
+                        WHERE LTRIM(RTRIM(co_ubicacion)) = LTRIM(RTRIM(@id))
+                           OR LTRIM(RTRIM(co_ubicacion2)) = LTRIM(RTRIM(@id))
+                           OR LTRIM(RTRIM(co_ubicacion3)) = LTRIM(RTRIM(@id))
+                        UNION
+                        SELECT co_art FROM saArticulo
+                        WHERE LTRIM(RTRIM(co_ubicacion)) = LTRIM(RTRIM(@id))
+                    ) t
+                `);
+            const total = Number(refs.recordset[0]?.total || 0);
+            if (total > 0) {
+                throw new Error(`No se puede eliminar la ubicación ${id} porque está asignada a ${total} artículo(s).`);
+            }
+
+            try {
+                await pool.request()
+                    .input('id', sql.VarChar, id)
+                    .query('DELETE FROM saUbicacion WHERE LTRIM(RTRIM(co_ubicacion)) = LTRIM(RTRIM(@id))');
+            } catch (delErr) {
+                const msg = String(delErr?.message || '');
+                if (delErr?.number === 547 || msg.includes('REFERENCE constraint')) {
+                    throw new Error(`No se puede eliminar la ubicación ${id} porque tiene registros asociados en Profit Plus.`);
+                }
+                throw delErr;
+            }
+        });
+
+        return writeResponse(res, outcome, `Sede especificada no encontrada.`);
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 module.exports = router;
