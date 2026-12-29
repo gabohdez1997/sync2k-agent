@@ -636,14 +636,24 @@ router.get('/almacenes', async (req, res) => {
             }
 
             const r = pool.request();
-            let query = `SELECT RTRIM(co_alma) AS co_alma, RTRIM(des_alma) AS des_alma FROM saAlmacen`;
+            const includeTemp = String(req.query.include_temp || '').toLowerCase() === 'true';
+            let query = `SELECT RTRIM(co_alma) AS co_alma, RTRIM(des_alma) AS des_alma, alm_temp, noventa, nocompra FROM saAlmacen`;
+
+            const conditions = [];
+            if (!includeTemp) {
+                conditions.push(`ISNULL(alm_temp, 0) = 0`);
+            }
 
             // Filtrar por los códigos de sucursal de Profit asociados a esta sede
             const codes = (srv.profit_branch_codes || []).map(c => typeof c === 'string' ? c : c.code).filter(Boolean);
             if (codes.length > 0) {
                 const params = codes.map((c, i) => `@c${i}`).join(',');
                 codes.forEach((c, i) => r.input(`c${i}`, sql.Char, c));
-                query += ` WHERE co_sucur IN (${params})`;
+                conditions.push(`co_sucur IN (${params})`);
+            }
+
+            if (conditions.length > 0) {
+                query += ` WHERE ${conditions.join(' AND ')}`;
             }
 
             const result = await r.query(query);

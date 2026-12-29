@@ -270,10 +270,11 @@ router.post('/', async (req, res) => {
 
     const outcome = await executeWrite(req.query.sede || null, req.sqlAuth, async (pool) => {
         // 1. Cargar Catálogos y Parámetros Globales (Fallbacks)
-        const [resMoneda, resUSD, resAlma, resVen, resCond, resSucu, resCli, resTax, resTasa, resCtaIE, resTran] = await Promise.all([
+        const [resMoneda, resUSD, resAlma, resBlockedAlma, resVen, resCond, resSucu, resCli, resTax, resTasa, resCtaIE, resTran] = await Promise.all([
             pool.request().query(`SELECT TOP 1 RTRIM(g_moneda) AS g_moneda FROM par_emp`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_mone)  AS co_mone   FROM saMoneda WHERE LTRIM(RTRIM(co_mone)) IN ('US$','USD','DOL','$','US') OR mone_des LIKE '%Dolar%'`),
-            pool.request().query(`SELECT TOP 1 RTRIM(co_alma) AS co_alma FROM saAlmacen`),
+            pool.request().query(`SELECT TOP 1 RTRIM(co_alma) AS co_alma FROM saAlmacen WHERE ISNULL(alm_temp, 0) = 0 AND ISNULL(noventa, 0) = 0`),
+            pool.request().query(`SELECT RTRIM(co_alma) AS co_alma, RTRIM(des_alma) AS des_alma FROM saAlmacen WHERE ISNULL(noventa, 0) = 1 OR ISNULL(alm_temp, 0) = 1`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_ven)  AS co_ven  FROM saVendedor`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_cond) AS co_cond FROM saCondicionPago`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_sucur) AS co_sucur FROM saSucursal`),
@@ -322,6 +323,16 @@ router.post('/', async (req, res) => {
         const defVen   = cli.co_ven   || resVen.recordset[0]?.co_ven     || '01';
         const defCond  = cli.cond_pag || resCond.recordset[0]?.co_cond   || '01';
         const defAlma  = resAlma.recordset[0]?.co_alma   || '01';
+
+        const blockedAlmaMap = new Map(
+            (resBlockedAlma.recordset || []).map(a => [String(a.co_alma || '').trim().toUpperCase(), String(a.des_alma || '').trim()])
+        );
+        for (const item of (data.renglones || [])) {
+            const almaCode = String(item.co_alma || defAlma || '').trim().toUpperCase();
+            if (blockedAlmaMap.has(almaCode)) {
+                throw new Error(`El almacén ${almaCode} (${blockedAlmaMap.get(almaCode)}) no está permitido para ventas.`);
+            }
+        }
         const defSucu  = resSucu.recordset[0]?.co_sucur  || '01';
         const defCtaIE = resCtaIE.recordset[0]?.co_cta_ingr_egr || '01';
         const defTran  = resTran.recordset[0]?.co_tran || '01';
