@@ -190,6 +190,12 @@ function isPersonaNaturalCliente(cliRow) {
 function evaluateClientRetentionEligibility(cliRow) {
     const isPersonaNatural = isPersonaNaturalCliente(cliRow);
     const rawPorcEsp = Number(cliRow?.porc_esp) || 0;
+    const rawContrib = Boolean(
+        cliRow?.contrib === true ||
+        cliRow?.contrib === 1 ||
+        cliRow?.contrib === '1' ||
+        String(cliRow?.contrib || '').trim().toLowerCase() === 'true'
+    );
     const rawContribuE = Boolean(
         cliRow?.contribu_e === true ||
         cliRow?.contribu_e === 1 ||
@@ -197,7 +203,7 @@ function evaluateClientRetentionEligibility(cliRow) {
         String(cliRow?.contribu_e || '').trim().toLowerCase() === 'true'
     );
     const canRetainIva = !isPersonaNatural && rawContribuE && rawPorcEsp > 0;
-    const canRetainIslr = !isPersonaNatural;
+    const canRetainIslr = !isPersonaNatural && (rawContrib || rawContribuE);
     return {
         isPersonaNatural,
         canRetainIva,
@@ -1398,7 +1404,7 @@ router.post('/', async (req, res) => {
                 .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
                 .query(`
                     SELECT TOP 1 RTRIM(co_cli) AS co_cli, RTRIM(ISNULL(rif, '')) AS rif,
-                           RTRIM(ISNULL(tipo_per, '')) AS tipo_per, contribu_e, ISNULL(porc_esp, 0) AS porc_esp
+                           RTRIM(ISNULL(tipo_per, '')) AS tipo_per, contrib, contribu_e, ISNULL(porc_esp, 0) AS porc_esp
                     FROM saCliente
                     WHERE LTRIM(RTRIM(co_cli)) = LTRIM(RTRIM(@co_cli))
                 `);
@@ -2994,7 +3000,7 @@ router.put('/:cob_num', async (req, res) => {
                 .input('co_cli', sql.Char(16), padProfit(data.co_cli, 16))
                 .query(`
                     SELECT TOP 1 RTRIM(co_cli) AS co_cli, RTRIM(ISNULL(rif, '')) AS rif,
-                           RTRIM(ISNULL(tipo_per, '')) AS tipo_per, contribu_e, ISNULL(porc_esp, 0) AS porc_esp
+                           RTRIM(ISNULL(tipo_per, '')) AS tipo_per, contrib, contribu_e, ISNULL(porc_esp, 0) AS porc_esp
                     FROM saCliente
                     WHERE LTRIM(RTRIM(co_cli)) = LTRIM(RTRIM(@co_cli))
                 `);

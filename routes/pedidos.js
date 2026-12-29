@@ -278,7 +278,7 @@ router.post('/', async (req, res) => {
             pool.request().query(`SELECT TOP 1 RTRIM(co_ven)  AS co_ven  FROM saVendedor`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_cond) AS co_cond FROM saCondicionPago`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_sucur) AS co_sucur FROM saSucursal`),
-            pool.request().input('co_cli', sql.Char(16), data.co_cli).query(`SELECT RTRIM(co_mone) as co_mone, RTRIM(cond_pag) as cond_pag, RTRIM(co_ven) as co_ven, RTRIM(co_sucu_in) as co_sucu, RTRIM(rif) as rif, RTRIM(tipo_per) as tipo_per, contribu_e, porc_esp FROM saCliente WHERE co_cli = @co_cli`),
+            pool.request().input('co_cli', sql.Char(16), data.co_cli).query(`SELECT RTRIM(co_mone) as co_mone, RTRIM(cond_pag) as cond_pag, RTRIM(co_ven) as co_ven, RTRIM(co_sucu_in) as co_sucu, RTRIM(rif) as rif, RTRIM(tipo_per) as tipo_per, contrib, contribu_e, porc_esp FROM saCliente WHERE co_cli = @co_cli`),
             pool.request().query(`SELECT TOP 1 RTRIM(tax_id) AS tax_id FROM saTax`),
             pool.request().query(`SELECT TOP 1 tasa_v FROM saTasa WHERE LTRIM(RTRIM(co_mone)) IN ('US$','USD','DOL','$','US') ORDER BY fecha DESC`),
             pool.request().query(`SELECT TOP 1 RTRIM(co_cta_ingr_egr) AS co_cta_ingr_egr FROM saCuentaIngEgr`),
@@ -291,11 +291,12 @@ router.post('/', async (req, res) => {
         const cleanRif = String(cli.rif || data.client?.rif || '').toUpperCase().replace(/[\s.-]/g, '');
         const cleanCoCli = String(data.co_cli || '').toUpperCase().replace(/[\s.-]/g, '');
         const isNatural = /^[VEP]\d+$/.test(cleanRif) || /^\d+$/.test(cleanRif) || /^[VEP]\d+$/.test(cleanCoCli) || cli.tipo_per === '1' || cli.tipo_per === '2';
+        const hasContribFlag = cli.contrib === true || cli.contrib === 1 || cli.contrib === '1' || String(cli.contrib).trim().toLowerCase() === 'true';
         const hasSpecialFlag = cli.contribu_e === true || cli.contribu_e === 1 || cli.contribu_e === '1' || String(cli.contribu_e).trim().toLowerCase() === 'true';
         const porcEsp = Number(cli.porc_esp ?? 0);
         const isSpecialFromDb = !isNatural && hasSpecialFlag && porcEsp > 0;
         const isContribuyenteEspecial = data.is_contribuyente_especial !== undefined ? Boolean(data.is_contribuyente_especial) : isSpecialFromDb;
-        const canRetainIslr = data.can_retain_islr !== undefined ? Boolean(data.can_retain_islr) : (!isNatural || isContribuyenteEspecial);
+        const canRetainIslr = data.can_retain_islr !== undefined ? Boolean(data.can_retain_islr) : (!isNatural && (hasContribFlag || hasSpecialFlag));
 
         if (canRetainIslr && Array.isArray(data.renglones)) {
             const hasFlete = data.renglones.some(r => {
